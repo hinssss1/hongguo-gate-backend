@@ -2,11 +2,13 @@
 
 单文件 Python 服务（标准库 + SQLite，零第三方依赖）。激活码只认数据库中真实存在且未使用过的码，**每个激活码只能成功核销一次**。
 
+管理后台使用**账号密码登录**：密码以 PBKDF2-SHA256 哈希保存/校验，登录后发放 `HttpOnly; SameSite=Strict; Path=/admin` 会话 Cookie（HTTPS 下自动加 `Secure`），表单带 CSRF 校验，同一 IP 登录失败 5 次锁定 5 分钟，支持退出登录；管理地址中不出现任何明文令牌。
+
 ## 目录结构
 
 ```
 backend/
-├── app.py                     # 服务端（HTTP API + 管理页 + CLI）
+├── app.py                     # 服务端（HTTP API + 登录管理页 + CLI）
 ├── test_api.py                # 集成自测（临时数据库，可直接运行）
 ├── Dockerfile
 ├── docker-compose.yml
@@ -16,31 +18,51 @@ backend/
     └── Caddyfile.example      # Caddy HTTPS 反代示例
 ```
 
+## 准备工作：生成管理员密码哈希
+
+```bash
+cd backend
+python3 app.py hash-password
+# 按提示输入两遍密码（不回显），输出一行：
+# HG_ADMIN_PASSWORD_HASH=pbkdf2_sha256$240000$...
+```
+
+非交互方式（例如写入环境变量）：`printf '%s\n' '你的密码' | python3 app.py hash-password`。
+也可以临时用 `HG_ADMIN_PASSWORD` 明文环境变量（启动时在内存中哈希），但正式部署推荐上面的哈希方式。未配置密码哈希/明文密码时，管理页自动关闭（`/admin` 返回 404），仅激活接口和 CLI 可用。
+
 ## 方式一：直接运行（最快）
 
 需要 Python 3.8+（服务器自带 python3 即可），无需安装任何依赖：
 
 ```bash
 cd backend
-python3 app.py add --count 10 --note "第一批"   # 生成 10 个激活码并打印
-python3 app.py list                              # 查看激活码状态
-HG_ADMIN_TOKEN='一串足够长的随机串' python3 app.py serve --host 0.0.0.0 --port 8787
+export HG_ADMIN_USER=admin
+export HG_ADMIN_PASSWORD_HASH='pbkdf2_sha256$240000$...'   # 换成上一步生成的值
+python3 app.py serve --host 0.0.0.0 --port 8787
 ```
 
-默认数据库在 `backend/data/codes.db`。启动后：
+另开终端发码或查看（默认数据库在 `backend/data/codes.db`）：
+
+```bash
+python3 app.py add --count 10 --note "第一批"
+python3 app.py list
+python3 app.py stats
+```
+
+启动后：
 
 - 验证接口：`POST http://<服务器>:8787/api/activate`
 - 健康检查：`GET http://<服务器>:8787/healthz`
-- 管理页：`http://<服务器>:8787/admin?token=<HG_ADMIN_TOKEN>`（可在页面里填数量、备注生成激活码并查看使用状态；不设 `HG_ADMIN_TOKEN` 则管理页关闭）
-
-也可以纯命令行发码：`python3 app.py add --count 5 --note "第二批"`。
+- 管理后台：`http://<服务器>:8787/admin` → 自动跳转到 `/admin/login` → 登录后生成激活码、查看已用/未用状态与设备 ID
 
 ## 方式二：Docker Compose（推荐长期运行）
 
 ```bash
 cd backend
 cp .env.example .env
-# 编辑 .env，把 HG_ADMIN_TOKEN 改成你自己的长随机串
+# 生成密码哈希并粘贴到 .env 的 HG_ADMIN_PASSWORD_HASH=
+docker compose run --rm hongguo-gate python app.py hash-password
+# 或在本机（需要 Python）执行 python3 app.py hash-password
 docker compose up -d --build
 docker compose logs -f
 ```
@@ -59,7 +81,9 @@ sudo mkdir -p /opt/hongguo-gate/data
 sudo cp app.py /opt/hongguo-gate/
 sudo chown -R www-data:www-data /opt/hongguo-gate
 sudo cp deploy/hongguo-gate.service /etc/systemd/system/
-# 编辑 /etc/systemd/system/hongguo-gate.service，取消 HG_ADMIN_TOKEN 的注释并改令牌
+# 创建仅 root/www-data 可读的管理员配置
+sudo bash -c "printf 'HG_ADMIN_USER=admin\nHG_ADMIN_PASSWORD_HASH=替换为生成的哈希\n' > /opt/hongguo-gate/admin.env"
+sudo chmod 600 /opt/hongguo-gate/admin.env && sudo chown www-data:www-data /opt/hongguo-gate/admin.env
 sudo systemctl daemon-reload
 sudo systemctl enable --now hongguo-gate
 ```
@@ -71,10 +95,20 @@ sudo systemctl enable --now hongguo-gate
 | `HG_HOST` | `0.0.0.0` | 监听地址（放在反代后面建议 `127.0.0.1`） |
 | `HG_PORT` | `8787` | 监听端口 |
 | `HG_DB` | `backend/data/codes.db` | SQLite 数据库路径 |
-| `HG_ADMIN_TOKEN` | 空（关闭管理页） | 管理页 `/admin` 与 `/admin/add` 的令牌 |
+| `HG_ADMIN_USER` | `admin` | 管理后台用户名 |
+| `HG_ADMIN_PASSWORD_HASH` | 空（关闭管理后台） | `python app.py hash-password` 生成的管理员密码哈希 |
+| `HG_ADMIN_PASSWORD` | 空 | 明文备用项，启动时在内存中哈希；未设置上面的哈希时生效 |
+| `HG_SESSION_TTL` | `28800` | 管理会话有效秒数（默认 8 小时） |
 | `HG_RATE_LIMIT` | `30` | 每个 IP 时间窗内最多激活请求数 |
-| `HG_RATE_WINDOW` | `60` | 限流时间窗（秒） |
+| `HG_RATE_WINDOW` | `60` | 激活限流时间窗（秒） |
 | `HG_TRUST_PROXY` | 空 | 设为 `1` 时从 `X-Forwarded-For` 取真实 IP（在反代后开启） |
+
+## 管理后台说明
+
+- 访问 `/admin` 未登录会 303 跳转到 `/admin/login`；登录成功种下 `hg_admin_session` Cookie，退出登录或重启服务后会话失效（会话保存在内存中）。
+- 登录失败 5 次（同一 IP，5 分钟窗口）后返回 429，暂时锁定。
+- 生成激活码、退出登录都是 POST 表单，均带 CSRF 隐藏字段校验。
+- TLS 终止在反代时，确保反代传入 `X-Forwarded-Proto: https`，Cookie 会自动带 `Secure` 标记。
 
 ## 接口协议（已与 APK 对齐）
 
@@ -97,12 +131,13 @@ sudo systemctl enable --now hongguo-gate
 
 ## 启用 HTTPS（强烈建议）
 
-APK 中写的是完整 URL，生产环境请用域名 + HTTPS，例如用 Caddy（自动申请证书）：
+管理登录与激活请求都应通过 HTTPS 传输，生产环境请用域名 + HTTPS，例如 Caddy（自动申请证书）：
 
 ```
 gate.example.com {
     reverse_proxy 127.0.0.1:8787 {
         header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto https
     }
 }
 ```
@@ -115,6 +150,7 @@ Nginx 反代要点：
 location / {
     proxy_pass http://127.0.0.1:8787;
     proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
 
@@ -125,11 +161,11 @@ cd backend
 python3 test_api.py
 ```
 
-覆盖：健康检查、管理页鉴权、发码、正确激活、重复使用拒绝、不存在码拒绝、格式错拒绝、8 线程并发抢同一码仅 1 次成功、统计。
+覆盖：健康检查、管理后台未登录重定向、登录失败拒绝、会话 Cookie 标志、CSRF 校验、登录后发码、退出登录使旧会话失效、登录失败限速、未配置密码时关闭管理后台、正确激活、重复使用拒绝、不存在码拒绝、格式错拒绝、8 线程并发抢同一码仅 1 次成功、统计。
 
 ## 安全提醒
 
-- 管理令牌 `HG_ADMIN_TOKEN` 请用长随机串，不要暴露在公网明文 HTTP 下；管理页用完即可关闭浏览器标签。
+- 管理后台务必通过 HTTPS 访问；直接暴露 HTTP 时账号密码在网络上是明文传输。
 - 定期备份 `data/codes.db`；删除数据库等于清空全部激活码。
 - 每个激活码只能成功使用一次；用户清数据/重装后需要新码。
-- 后台日志不打印完整激活码（中间用 `***` 遮蔽）。
+- 后台日志不打印完整激活码（中间用 `***` 遮蔽），也不打印密码。

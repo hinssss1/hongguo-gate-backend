@@ -7,6 +7,9 @@ services:
       - "8787:8787"
     environment:
       HG_DB: /data/codes.db
-      HG_ADMIN_TOKEN: ${HG_ADMIN_TOKEN:?请先把 .env.example 复制为 .env 并设置 HG_ADMIN_TOKEN}
+      HG_ADMIN_USER: ${HG_ADMIN_USER:-admin}
+      HG_ADMIN_PASSWORD_HASH: ${HG_ADMIN_PASSWORD_HASH:-}
+      HG_SESSION_TTL: ${HG_SESSION_TTL:-28800}
+      HG_TRUST_PROXY: ${HG_TRUST_PROXY:-}
     volumes:
       - ./data:/data

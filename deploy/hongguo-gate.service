@@ -10,8 +10,8 @@ WorkingDirectory=/opt/hongguo-gate
 Environment=HG_DB=/opt/hongguo-gate/data/codes.db
 Environment=HG_HOST=127.0.0.1
 Environment=HG_PORT=8787
-# 取消注释并改成你自己的管理令牌
-# Environment=HG_ADMIN_TOKEN=change-me-strong-token
+# 管理员配置放在 admin.env（权限 600）：HG_ADMIN_USER=admin / HG_ADMIN_PASSWORD_HASH=...
+EnvironmentFile=-/opt/hongguo-gate/admin.env
 ExecStart=/usr/bin/python3 /opt/hongguo-gate/app.py serve
 Restart=always
 RestartSec=2
