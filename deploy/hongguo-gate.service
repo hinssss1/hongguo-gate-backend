@@ -1,0 +1,24 @@
+[Unit]
+Description=Hongguo activation gate backend
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/hongguo-gate
+Environment=HG_DB=/opt/hongguo-gate/data/codes.db
+Environment=HG_HOST=127.0.0.1
+Environment=HG_PORT=8787
+# 取消注释并改成你自己的管理令牌
+# Environment=HG_ADMIN_TOKEN=change-me-strong-token
+ExecStart=/usr/bin/python3 /opt/hongguo-gate/app.py serve
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
