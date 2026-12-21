@@ -170,16 +170,17 @@ python3 test_api.py
 - 每个激活码只能成功使用一次；用户清数据/重装后需要新码。
 - 后台日志不打印完整激活码（中间用 `***` 遮蔽），也不打印密码。
 
-## Moonbase 线上部署版（2026-12-18，与仓库版的差异）
+## Moonbase 线上部署版（2026-12-21 更新，与仓库版的差异）
 
 线上运行在 Moonbase 免费档（https://hongguo-gate.moonbase.host），不是仓库里的单文件版，部署时做过以下改造，新增功能请注意兼容：
 
-- **框架**：Moonbase 的 Python 只支持 Flask/Django/FastAPI，不支持自定义 `python main.py`，所以加了 Flask 包装层（`app.py` 为入口，核心逻辑在 `gate.py`），依赖见 `requirements.txt`（Flask + psycopg）。
-- **存储**：激活码存在 Moonbase 托管 PostgreSQL（免费档自带，`moonbase.json` 里声明），重启/休眠唤醒/重新部署都不丢；无 `DATABASE_URL` 时才回退本地 SQLite（仅本地开发，Moonbase 上是临时的）。注意：切换到 PostgreSQL 之前 SQLite 里已生成的码没有迁移。
-- **建表方式**：运行时数据库用户没有 CREATE 权限，建表只能走 `moonbase.json` 的 migrate 钩子（`migrate.py`，部署时执行）；应用启动绝不执行 CREATE，运行时只做 DML。新增表也要加进 migrate，否则线上会 503。
-- **会话持久化**：管理会话存在 PostgreSQL 的 `admin_sessions` 表（只存 Cookie 的 SHA-256 哈希），解决多 worker/重启后“刷新就退出登录”；Cookie 为 HttpOnly+Secure+SameSite=Lax、Path=/admin、8 小时，CSRF 与登录限速保留。
-- **健康检查**：`/healthz` 返回 `storage` 字段，`postgres` 表示持久化正常。
+- **框架**：Moonbase 的 Python 只支持 Flask/Django/FastAPI，不支持自定义 `python main.py`，所以加了 Flask 包装层（`app.py` 为入口，核心逻辑在 `gate.py`），依赖见 `requirements.txt`（Flask + gunicorn + psycopg；psycopg 仅为旧 PostgreSQL 回退保留）。
+- **存储（2026-12-21 已迁 Turso）**：激活码与管理会话存在 Turso 免费数据库（新加坡，`libsql://hins-hins11.aws-ap-southeast-1.turso.io`），与 Moonbase 服务器分离——服务器没了数据还在，换个地方部署、填上 Turso 连接即可接着用。实现为 `tursostore.py`（纯标准库 `urllib` 调 Turso HTTP pipeline API，零新增依赖），接口与旧 `pgstore.py` 一致。原 PostgreSQL 中 4 个已使用码已全部导入 Turso。
+- **存储选择顺序**：`TURSO_AUTH_TOKEN` 与 `TURSO_DATABASE_URL` 都设置时优先 Turso；否则有 `DATABASE_URL` 用 Moonbase PostgreSQL；都没有才回退本地 SQLite（仅本地开发，Moonbase 上是临时的）。注意：切换存储前旧库里的码不会自动迁移，换存储要先导出导入。
+- **建表方式**：Turso 下应用启动时 `init_db` 执行 `CREATE TABLE IF NOT EXISTS`（`codes` + `admin_sessions` + 索引），新增表加进 `tursostore.init_db` 即可。旧 PostgreSQL 路径仍走 `moonbase.json` 的 migrate 钩子（`migrate.py`），运行时无 CREATE 权限。
+- **会话持久化**：管理会话存在当前存储的 `admin_sessions` 表（只存 Cookie 的 SHA-256 哈希），解决多 worker/重启后“刷新就退出登录”；Cookie 为 HttpOnly+Secure+SameSite=Lax、Path=/admin、8 小时，CSRF 与登录限速保留。
+- **健康检查**：`/healthz` 返回 `storage` 字段，线上应为 `turso`；若变成 `postgres`/`sqlite` 说明 Turso 环境变量丢了，先查后台设置再发码。
 - **保活**：Moonbase 免费档闲置约 30 分钟休眠，外部每 9 分钟 ping `https://hongguo-gate.moonbase.host/__moonbase__/wake` 保活（光 ping `/healthz` 唤不醒，必须调 wake 接口）。
-- **环境变量**（Moonbase 后台设置）：`HG_ADMIN_USER=admin`、`HG_ADMIN_PASSWORD_HASH`（必填）、`HG_TRUST_PROXY=1`；`DATABASE_URL` 等由 Moonbase 注入，不要自己设。旧的 `HG_ADMIN_TOKEN` 已作废。
+- **环境变量**（Moonbase 后台设置）：`HG_ADMIN_USER=admin`、`HG_ADMIN_PASSWORD_HASH`（必填）、`HG_TRUST_PROXY=1`、`TURSO_DATABASE_URL`、`TURSO_AUTH_TOKEN`（必填，勿提交到仓库）；`DATABASE_URL` 等由 Moonbase 注入，不要自己设。旧的 `HG_ADMIN_TOKEN` 已作废。
 
-仓库版（单文件 + SQLite）与线上版（Flask + PostgreSQL）接口协议一致：`POST /api/activate`、`/admin`、`/healthz`。
+仓库版（单文件 + SQLite）与线上版（Flask + Turso）接口协议一致：`POST /api/activate`、`/admin`、`/healthz`。
