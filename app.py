@@ -35,9 +35,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-SALT = "HG2026"
 CHAR_CLASS = "[0-9ABCDEFGHJKMNPQRSTVWXYZ]"
-CODE_RE = re.compile(r"^HG-" + CHAR_CLASS + "{4}-" + CHAR_CLASS + "{4}$")
+DEFAULT_PROJECT = os.environ.get("HG_DEFAULT_PROJECT", "hongguo")
+
+# 首次建库时写入的默认项目：(slug, 显示名, 码前缀, 校验盐)
+PROJECT_SEEDS = (
+    ("hongguo", "红果", "HG", "HG2026"),
+    ("meiyou", "美柚", "MY", "MY2026"),
+)
+SLUG_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
+PREFIX_RE = re.compile(r"^[A-Z0-9]{2,4}$")
+ACTIVATE_PATH_RE = re.compile(r"^/api/([a-z0-9_-]{1,24})/activate$")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DB = os.path.join(BASE_DIR, "data", "codes.db")
@@ -49,6 +57,7 @@ log = logging.getLogger("hongguo-gate")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS codes (
     code TEXT PRIMARY KEY,
+    project TEXT NOT NULL DEFAULT 'hongguo',
     note TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     used_at INTEGER,
@@ -56,21 +65,36 @@ CREATE TABLE IF NOT EXISTS codes (
     token TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_codes_created ON codes(created_at);
+CREATE TABLE IF NOT EXISTS projects (
+    slug TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
 """
 
 
 # ---------------------------------------------------------------- 激活码算法
 
-def checksum(block1):
+def code_re(prefix):
+    return re.compile("^" + re.escape(prefix) + "-" + CHAR_CLASS + "{4}-" + CHAR_CLASS + "{4}$")
+
+
+def checksum(block1, prefix="HG", salt="HG2026"):
     h = 0
-    for ch in "HG" + block1 + SALT:
+    for ch in prefix + block1 + salt:
         h = (h * 31 + ord(ch)) & 0xFFFFFFFF
     return "".join(ALPHABET[(h >> (i * 5)) & 31] for i in range(4))
 
 
-def gen_code():
+def gen_code(prefix="HG", salt="HG2026"):
     block = "".join(secrets.choice(ALPHABET) for _ in range(4))
-    return "HG-%s-%s" % (block, checksum(block))
+    return "%s-%s-%s" % (prefix, block, checksum(block, prefix, salt))
+
+
+CODE_RE = code_re("HG")
 
 
 def normalize_code(value):
@@ -129,6 +153,21 @@ def verify_password(password, stored):
 
 # ---------------------------------------------------------------- 数据库
 
+def _ensure_schema(con):
+    """老库升级：补 project 列 + 索引，并写入默认项目。"""
+    cols = [r[1] for r in con.execute("PRAGMA table_info(codes)")]
+    if "project" not in cols:
+        con.execute("ALTER TABLE codes ADD COLUMN project TEXT NOT NULL DEFAULT 'hongguo'")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_codes_project ON codes(project, used_at)")
+    now = int(time.time())
+    for slug, name, prefix, salt in PROJECT_SEEDS:
+        con.execute(
+            "INSERT OR IGNORE INTO projects (slug, name, prefix, salt, enabled, created_at) "
+            "VALUES (?, ?, ?, ?, 1, ?)",
+            (slug, name, prefix, salt, now),
+        )
+
+
 def connect(db_path):
     parent = os.path.dirname(os.path.abspath(db_path))
     if parent and not os.path.isdir(parent):
@@ -137,6 +176,7 @@ def connect(db_path):
     con.execute("PRAGMA busy_timeout=5000")
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(SCHEMA)
+    _ensure_schema(con)
     return con
 
 
@@ -144,18 +184,94 @@ def init_db(db_path):
     connect(db_path).close()
 
 
-def add_codes(db_path, count, note=""):
+def list_projects(db_path):
+    con = connect(db_path)
+    try:
+        return con.execute(
+            "SELECT slug, name, prefix, salt, enabled, created_at FROM projects "
+            "ORDER BY created_at, slug"
+        ).fetchall()
+    finally:
+        con.close()
+
+
+def get_project(db_path, slug):
+    con = connect(db_path)
+    try:
+        return con.execute(
+            "SELECT slug, name, prefix, salt, enabled, created_at FROM projects WHERE slug = ?",
+            (slug,),
+        ).fetchone()
+    finally:
+        con.close()
+
+
+def create_project(db_path, slug, name, prefix, salt=None):
+    con = connect(db_path)
+    try:
+        con.execute(
+            "INSERT INTO projects (slug, name, prefix, salt, enabled, created_at) "
+            "VALUES (?, ?, ?, ?, 1, ?)",
+            (slug, name, prefix, salt or secrets.token_hex(4).upper(), int(time.time())),
+        )
+    finally:
+        con.close()
+
+
+def set_project_enabled(db_path, slug, enabled):
+    con = connect(db_path)
+    try:
+        cur = con.execute(
+            "UPDATE projects SET enabled = ? WHERE slug = ?",
+            (1 if enabled else 0, slug),
+        )
+        return cur.rowcount == 1
+    finally:
+        con.close()
+
+
+def _norm_device(value):
+    if not isinstance(value, str):
+        return ""
+    return value.strip().lower()[:128]
+
+
+def parse_devices(raw):
+    """后台「绑定设备号」输入（每行一个，也接受逗号分隔）→ 去重保序的设备号列表（最多 500）。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        text = "\n".join(str(x) for x in raw)
+    else:
+        text = str(raw)
+    items = text.replace(",", "\n").splitlines()
+    out = []
+    for item in items:
+        dev = _norm_device(item)
+        if dev and dev not in out:
+            out.append(dev)
+    return out[:500]
+
+
+def add_codes(db_path, count, note="", project=DEFAULT_PROJECT, devices=None):
+    """devices 给出时：按下标为每个码绑定设备（一机一码，该码只能在这台设备上激活）。"""
+    row = get_project(db_path, project)
+    if row is None:
+        raise ValueError("unknown project: %s" % project)
+    prefix, salt = row[2], row[3]
     con = connect(db_path)
     now = int(time.time())
     out = []
     try:
-        for _ in range(count):
+        for i in range(count):
+            bind = _norm_device(devices[i]) if devices and i < len(devices) else ""
             for _try in range(30):
-                code = gen_code()
+                code = gen_code(prefix, salt)
                 try:
                     con.execute(
-                        "INSERT INTO codes (code, note, created_at) VALUES (?, ?, ?)",
-                        (code, (note or "")[:120], now),
+                        "INSERT INTO codes (code, project, note, created_at, device_id) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (code, project, (note or "")[:120], now, bind or None),
                     )
                     out.append(code)
                     break
@@ -168,24 +284,33 @@ def add_codes(db_path, count, note=""):
     return out
 
 
-def redeem(db_path, code, device_id):
-    """一次性核销：返回 (ok, message, token)。并发下只有一次能成功。"""
+def redeem(db_path, code, device_id, project=DEFAULT_PROJECT):
+    """一次性核销：返回 (ok, message, token)。并发下只有一次能成功。
+    发码时绑定了设备的码（device_id 非空），只有该设备能激活。"""
+    device_id = _norm_device(device_id)
     con = sqlite3.connect(db_path, timeout=15, isolation_level=None)
     try:
         con.execute("PRAGMA busy_timeout=5000")
         con.execute("BEGIN IMMEDIATE")
-        row = con.execute("SELECT used_at FROM codes WHERE code = ?", (code,)).fetchone()
+        row = con.execute(
+            "SELECT used_at, device_id FROM codes WHERE code = ? AND project = ?", (code, project)
+        ).fetchone()
         if row is None:
             con.execute("ROLLBACK")
             return False, "激活码不存在", None
         if row[0] is not None:
             con.execute("ROLLBACK")
             return False, "该激活码已被使用", None
+        if row[1] and row[1] != device_id:
+            con.execute("ROLLBACK")
+            return False, "该激活码与当前设备不匹配", None
         token = secrets.token_hex(16)
         now = int(time.time())
         cur = con.execute(
-            "UPDATE codes SET used_at = ?, device_id = ?, token = ? WHERE code = ? AND used_at IS NULL",
-            (now, device_id, token, code),
+            "UPDATE codes SET used_at = ?, device_id = ?, token = ? "
+            "WHERE code = ? AND project = ? AND used_at IS NULL "
+            "AND (device_id IS NULL OR device_id = ?)",
+            (now, device_id, token, code, project, device_id),
         )
         if cur.rowcount != 1:
             con.execute("ROLLBACK")
@@ -202,11 +327,17 @@ def redeem(db_path, code, device_id):
         con.close()
 
 
-def list_codes(db_path, limit=200):
+def list_codes(db_path, limit=200, project=None):
     con = connect(db_path)
     try:
+        if project:
+            return con.execute(
+                "SELECT code, project, note, created_at, used_at, device_id, token FROM codes "
+                "WHERE project = ? ORDER BY used_at IS NOT NULL, created_at DESC, code LIMIT ?",
+                (project, limit),
+            ).fetchall()
         return con.execute(
-            "SELECT code, note, created_at, used_at, device_id, token FROM codes "
+            "SELECT code, project, note, created_at, used_at, device_id, token FROM codes "
             "ORDER BY used_at IS NOT NULL, created_at DESC, code LIMIT ?",
             (limit,),
         ).fetchall()
@@ -214,11 +345,17 @@ def list_codes(db_path, limit=200):
         con.close()
 
 
-def stats(db_path):
+def stats(db_path, project=None):
     con = connect(db_path)
     try:
-        total = con.execute("SELECT COUNT(*) FROM codes").fetchone()[0]
-        used = con.execute("SELECT COUNT(*) FROM codes WHERE used_at IS NOT NULL").fetchone()[0]
+        if project:
+            total = con.execute("SELECT COUNT(*) FROM codes WHERE project = ?", (project,)).fetchone()[0]
+            used = con.execute(
+                "SELECT COUNT(*) FROM codes WHERE project = ? AND used_at IS NOT NULL", (project,)
+            ).fetchone()[0]
+        else:
+            total = con.execute("SELECT COUNT(*) FROM codes").fetchone()[0]
+            used = con.execute("SELECT COUNT(*) FROM codes WHERE used_at IS NOT NULL").fetchone()[0]
     finally:
         con.close()
     return total, used, total - used
@@ -461,7 +598,8 @@ class Handler(BaseHTTPRequestHandler):
             if not sess:
                 self.send_redirect("/admin/login")
                 return
-            self.send_html(200, self._admin_page(csrf))
+            project = parse_qs(parsed.query).get("p", [""])[0].strip().lower()
+            self.send_html(200, self._admin_page(csrf, project))
             return
         if path == "/admin/login":
             if not self._admin_configured():
@@ -479,20 +617,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        m = ACTIVATE_PATH_RE.match(path)
         if path == "/api/activate":
-            self._handle_activate()
+            self._handle_activate(DEFAULT_PROJECT)
+        elif m:
+            self._handle_activate(m.group(1))
         elif path == "/admin/login":
             self._handle_admin_login()
         elif path == "/admin/logout":
             self._handle_admin_logout()
         elif path == "/admin/add":
             self._handle_admin_add()
+        elif path == "/admin/project/add":
+            self._handle_admin_project_add()
+        elif path == "/admin/project/toggle":
+            self._handle_admin_project_toggle()
         else:
             self.send_json(404, {"ok": False, "message": "not found"})
 
-    def _handle_activate(self):
+    def _handle_activate(self, project=DEFAULT_PROJECT):
+        row = get_project(self.db_path, project)
+        if row is None:
+            self.send_json(404, {"ok": False, "message": "项目不存在"})
+            return
+        if not row[4]:
+            self.send_json(403, {"ok": False, "message": "该项目已停用"})
+            return
         ip = self.client_ip()
-        if not self.limiter.allow(ip):
+        if not self.limiter.allow(project + "|" + ip):
             self.send_json(429, {"ok": False, "message": "请求过于频繁，请稍后再试"})
             return
         raw = self.read_body(4096)
@@ -512,11 +664,11 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(device_id, str):
             device_id = ""
         device_id = device_id.strip()[:128]
-        if not CODE_RE.match(code):
+        if not code_re(row[2]).match(code):
             self._log_attempt(ip, code, "bad_format")
             self.send_json(200, {"ok": False, "message": "激活码格式不正确"})
             return
-        ok, message, token = redeem(self.db_path, code, device_id)
+        ok, message, token = redeem(self.db_path, code, device_id, project)
         self._log_attempt(ip, code, "ok" if ok else message)
         if ok:
             self.send_json(200, {"ok": True, "message": message, "token": token})
@@ -590,24 +742,96 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html(403, self._page("请求被拒绝", "<p>CSRF 校验失败，请刷新页面后重试。</p>"))
             return
         note = form.get("note", [""])[0]
-        try:
-            count = int(form.get("count", ["1"])[0])
-        except ValueError:
-            self.send_html(400, self._page("参数错误", "<p>数量必须是数字。</p>"))
+        project = form.get("project", [""])[0].strip().lower() or DEFAULT_PROJECT
+        prow = get_project(self.db_path, project)
+        if prow is None:
+            self.send_html(400, self._page("参数错误", "<p>项目不存在。</p>"))
             return
-        if count < 1 or count > 500:
-            self.send_html(400, self._page("参数错误", "<p>单次数量限制 1~500。</p>"))
-            return
-        codes = add_codes(self.db_path, count, note.strip()[:120])
-        log.info("admin added %d codes", len(codes))
+        devices = parse_devices(form.get("devices", []))
+        if devices:
+            count = len(devices)
+        else:
+            try:
+                count = int(form.get("count", ["1"])[0])
+            except ValueError:
+                self.send_html(400, self._page("参数错误", "<p>数量必须是数字。</p>"))
+                return
+            if count < 1 or count > 500:
+                self.send_html(400, self._page("参数错误", "<p>单次数量限制 1~500。</p>"))
+                return
+        codes = add_codes(self.db_path, count, note.strip()[:120], project, devices or None)
+        log.info("admin added %d codes project=%s bound=%d", len(codes), project, len(devices))
         block = html.escape("\n".join(codes))
+        if devices:
+            pairs = "\n".join("%s  ->  %s" % (c, d) for c, d in zip(codes, devices))
+            tail = "<p>一机一码：每个激活码只绑定上面那台设备，其它设备激活会提示「该激活码与当前设备不匹配」；用过一次即失效。</p>"
+            block = html.escape(pairs)
+        else:
+            tail = "<p>每个激活码只能成功使用一次，请妥善保存。</p>"
         body = (
-            "<h3>已生成 %d 个激活码</h3>"
+            "<h3>已为「%s」生成 %d 个激活码</h3>"
             "<pre id=\"codes\" style=\"background:#f4f4f4;padding:12px;border-radius:6px;font-size:16px\">%s</pre>"
-            "<p>每个激活码只能成功使用一次，请妥善保存。</p>"
-            "<p><a href=\"/admin\">返回管理页</a></p>"
-        ) % (len(codes), block)
+            "%s"
+            "<p><a href=\"/admin?p=%s\">返回管理页</a></p>"
+        ) % (html.escape(prow[1]), len(codes), block, tail, html.escape(project))
         self.send_html(200, self._page("生成成功", body))
+
+    def _admin_form_ok(self):
+        """校验管理员登录 + CSRF，返回 (csrf, form) 或 None（已发送响应）。"""
+        if not self._admin_configured():
+            self.send_html(404, "<h3>404</h3>")
+            return None
+        _sid, sess, csrf = self._current_session()
+        if not sess:
+            self.send_redirect("/admin/login")
+            return None
+        raw = self.read_body(8192)
+        if raw is None:
+            self.send_html(400, self._page("请求错误", "<p>请求体为空或过大。</p>"))
+            return None
+        form = parse_qs(raw, keep_blank_values=True)
+        if not _safe_eq(form.get("csrf", [""])[0], csrf):
+            self.send_html(403, self._page("请求被拒绝", "<p>CSRF 校验失败，请刷新页面后重试。</p>"))
+            return None
+        return csrf, form
+
+    def _handle_admin_project_add(self):
+        got = self._admin_form_ok()
+        if got is None:
+            return
+        _csrf, form = got
+        name = form.get("name", [""])[0].strip()[:40]
+        slug = form.get("slug", [""])[0].strip().lower()
+        prefix = form.get("prefix", [""])[0].strip().upper()
+        if not name or not SLUG_RE.match(slug):
+            self.send_html(400, self._page("参数错误", "<p>项目名称必填，slug 只能用小写字母、数字、- 和 _（1~24 位）。</p>"))
+            return
+        if not PREFIX_RE.match(prefix):
+            self.send_html(400, self._page("参数错误", "<p>码前缀只能是 2~4 位大写字母或数字。</p>"))
+            return
+        projects = list_projects(self.db_path)
+        if any(p[0] == slug for p in projects):
+            self.send_html(400, self._page("参数错误", "<p>slug 已存在。</p>"))
+            return
+        if any(p[2] == prefix for p in projects):
+            self.send_html(400, self._page("参数错误", "<p>码前缀已被其它项目使用。</p>"))
+            return
+        create_project(self.db_path, slug, name, prefix)
+        log.info("admin created project slug=%s prefix=%s", slug, prefix)
+        self.send_redirect("/admin?p=" + slug)
+
+    def _handle_admin_project_toggle(self):
+        got = self._admin_form_ok()
+        if got is None:
+            return
+        _csrf, form = got
+        slug = form.get("slug", [""])[0].strip().lower()
+        enabled = form.get("enabled", ["0"])[0] == "1"
+        if not set_project_enabled(self.db_path, slug, enabled):
+            self.send_html(400, self._page("参数错误", "<p>项目不存在。</p>"))
+            return
+        log.info("admin toggled project slug=%s enabled=%s", slug, enabled)
+        self.send_redirect("/admin?p=" + slug)
 
     # ---------- logging
 
@@ -631,7 +855,7 @@ class Handler(BaseHTTPRequestHandler):
             "button{padding:7px 14px;border:0;border-radius:4px;background:#d93a2b;color:#fff;cursor:pointer}"
             "table{border-collapse:collapse;width:100%%;font-size:14px}td,th{border:1px solid #e3e3e3;padding:6px;text-align:left}"
             "th{background:#fafafa}code{font-size:14px}</style></head><body>"
-            "<h2>红果激活码后台</h2>%s</body></html>"
+            "<h2>激活码后台</h2>%s</body></html>"
         ) % (html.escape(title), body)
 
     def _login_page(self, error=""):
@@ -645,35 +869,78 @@ class Handler(BaseHTTPRequestHandler):
         ) % err
         return self._page("管理员登录", body)
 
-    def _admin_page(self, csrf):
-        total, used, unused = stats(self.db_path)
-        rows = list_codes(self.db_path, 300)
+    def _admin_page(self, csrf, project=""):
+        projects = list_projects(self.db_path)
+        if project and not any(p[0] == project for p in projects):
+            project = ""
+        if project:
+            total, used, unused = stats(self.db_path, project)
+        else:
+            total, used, unused = stats(self.db_path)
+        rows = list_codes(self.db_path, 300, project or None)
         trs = []
-        for code, note, created_at, used_at, device_id, _token in rows:
+        for code, proj, note, created_at, used_at, device_id, _token in rows:
             state = "<b style=\"color:#c62828\">已使用</b>" if used_at else "<b style=\"color:#2e7d32\">未使用</b>"
+            dev = html.escape(device_id or "")
+            if dev and not used_at:
+                dev += " <span style=\"color:#888\">（已绑定）</span>"
             trs.append(
-                "<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+                "<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
                 % (
-                    html.escape(code), state, html.escape(note or ""),
-                    html.escape(fmt_time(used_at)), html.escape(device_id or ""),
+                    html.escape(code), html.escape(proj or ""), state, html.escape(note or ""),
+                    html.escape(fmt_time(used_at)), dev,
                     html.escape(fmt_time(created_at)),
                 )
             )
         csrf_attr = html.escape(csrf, quote=True)
+        bold = ' style="font-weight:bold"'
+        tabs = ['<a href="/admin"%s>全部</a>' % (bold if not project else "")]
+        opts = []
+        proj_rows = []
+        for slug, name, prefix, _salt, enabled, _created in projects:
+            tabs.append('<a href="/admin?p=%s"%s>%s</a>' % (slug, bold if slug == project else "", html.escape(name)))
+            sel = " selected" if slug == (project or DEFAULT_PROJECT) else ""
+            opts.append('<option value="%s"%s>%s（%s）%s</option>' % (
+                slug, sel, html.escape(name), slug, "" if enabled else " - 已停用"))
+            toggle = (
+                '<form method="post" action="/admin/project/toggle" style="display:inline">'
+                '<input type="hidden" name="csrf" value="%s"><input type="hidden" name="slug" value="%s">'
+                '<input type="hidden" name="enabled" value="%s">'
+                '<button type="submit" style="background:#666;padding:3px 8px;font-size:12px">%s</button></form>'
+                % (csrf_attr, slug, "0" if enabled else "1", "停用" if enabled else "启用")
+            )
+            proj_rows.append(
+                '<li><b>%s</b>（%s）前缀 <code>%s</code> · %s · <a href="/admin?p=%s">查看</a> %s</li>' % (
+                    html.escape(name), html.escape(slug), html.escape(prefix),
+                    "启用中" if enabled else '<b style="color:#c62828">已停用</b>', slug, toggle))
         body = (
+            "<p>项目：" + " ｜ ".join(tabs) + "</p>"
             "<p>总数 <b>%d</b> ｜ 已使用 <b>%d</b> ｜ 未使用 <b>%d</b></p>"
             "<form method=\"post\" action=\"/admin/add\">"
             "<input type=\"hidden\" name=\"csrf\" value=\"%s\">"
+            "项目 <select name=\"project\">%s</select> "
             "数量 <input type=\"number\" name=\"count\" value=\"5\" min=\"1\" max=\"500\" style=\"width:90px\">"
             "备注 <input type=\"text\" name=\"note\" placeholder=\"批次说明\" maxlength=\"120\">"
+            "<div>绑定设备号（选填，每行一个；填了就按设备号一机一码，数量自动取行数）<br>"
+            "<textarea name=\"devices\" rows=\"2\" style=\"width:100%%;max-width:640px;padding:6px;border:1px solid #bbb;border-radius:4px\" "
+            "placeholder=\"把用户激活弹窗里「复制设备号」的内容粘到这里，每行一个\"></textarea></div>"
             "<button type=\"submit\">生成激活码</button></form>"
             "<form method=\"post\" action=\"/admin/logout\" style=\"margin:12px 0\">"
             "<input type=\"hidden\" name=\"csrf\" value=\"%s\">"
             "<button type=\"submit\" style=\"background:#666\">退出登录</button></form>"
             "<h3>最近 300 个激活码</h3>"
-            "<table><tr><th>激活码</th><th>状态</th><th>备注</th><th>使用时间</th><th>设备 ID</th><th>创建时间</th></tr>%s</table>"
-            "<p style=\"color:#888;font-size:12px\">提示：生产环境请通过 HTTPS 访问管理页。</p>"
-        ) % (total, used, unused, csrf_attr, csrf_attr, "".join(trs))
+            "<table><tr><th>激活码</th><th>项目</th><th>状态</th><th>备注</th><th>使用时间</th><th>绑定/使用设备</th><th>创建时间</th></tr>%s</table>"
+            "<h3>项目</h3><ul style=\"padding-left:18px\">%s</ul>"
+            "<h3>新建项目</h3>"
+            "<form method=\"post\" action=\"/admin/project/add\">"
+            "<input type=\"hidden\" name=\"csrf\" value=\"%s\">"
+            "名称 <input type=\"text\" name=\"name\" placeholder=\"如：美柚\" maxlength=\"40\" style=\"width:140px\" required>"
+            "slug <input type=\"text\" name=\"slug\" placeholder=\"meiyou\" maxlength=\"24\" style=\"width:110px\" required>"
+            "码前缀 <input type=\"text\" name=\"prefix\" placeholder=\"MY\" maxlength=\"4\" style=\"width:70px\" required>"
+            "<button type=\"submit\">新建项目</button></form>"
+            "<p style=\"color:#888;font-size:12px\">提示：新项目的激活接口为 /api/&lt;slug&gt;/activate，校验盐自动生成。生产环境请通过 HTTPS 访问管理页。</p>"
+        ) % (total, used, unused, csrf_attr, "".join(opts), csrf_attr, "".join(trs),
+             "".join(proj_rows), csrf_attr)
         return self._page("激活码管理", body)
 
 
@@ -750,22 +1017,40 @@ def resolve_db(args):
 
 
 def cmd_add(args):
-    codes = add_codes(resolve_db(args), max(1, args.count), args.note)
-    for c in codes:
-        print(c)
+    devices = parse_devices(args.device) or None
+    count = len(devices) if devices else max(1, args.count)
+    codes = add_codes(resolve_db(args), count, args.note, args.project or DEFAULT_PROJECT, devices)
+    for i, c in enumerate(codes):
+        if devices:
+            print("%s  ->  %s" % (c, devices[i]))
+        else:
+            print(c)
 
 
 def cmd_list(args):
-    for code, note, created_at, used_at, device_id, _token in list_codes(resolve_db(args), 1000):
+    for code, project, note, created_at, used_at, device_id, _token in list_codes(
+            resolve_db(args), 1000, args.project or None):
         if used_at:
-            print("%s  USED    %s  device=%s  note=%s" % (code, fmt_time(used_at), device_id or "-", note or ""))
+            print("%s  USED    %s  project=%s  device=%s  note=%s" % (
+                code, fmt_time(used_at), project, device_id or "-", note or ""))
+        elif device_id:
+            print("%s  UNUSED  BOUND   project=%s  device=%s  note=%s" % (
+                code, project, device_id, note or ""))
         else:
-            print("%s  UNUSED  note=%s" % (code, note or ""))
+            print("%s  UNUSED  project=%s  note=%s" % (code, project, note or ""))
 
 
 def cmd_stats(args):
-    total, used, unused = stats(resolve_db(args))
+    total, used, unused = stats(resolve_db(args), args.project or None)
     print("total=%d used=%d unused=%d" % (total, used, unused))
+
+
+def cmd_projects(args):
+    db = resolve_db(args)
+    for slug, name, prefix, _salt, enabled, _created in list_projects(db):
+        total, used, unused = stats(db, slug)
+        print("%s  %s  prefix=%s  %s  total=%d used=%d unused=%d" % (
+            slug, name, prefix, "enabled" if enabled else "disabled", total, used, unused))
 
 
 def cmd_hash_password(_args):
@@ -804,13 +1089,21 @@ def build_parser():
     pa = sub.add_parser("add", parents=[common], help="生成激活码")
     pa.add_argument("--count", type=int, default=1)
     pa.add_argument("--note", default="")
+    pa.add_argument("--device", action="append", default=None,
+                    help="绑定设备号（一机一码），可重复；给出时每个设备生成一个码且忽略 --count")
+    pa.add_argument("--project", default=None, help="项目 slug（默认 HG_DEFAULT_PROJECT 或 hongguo）")
     pa.set_defaults(func=cmd_add)
 
     pl = sub.add_parser("list", parents=[common], help="列出激活码")
+    pl.add_argument("--project", default=None, help="只列出该项目的激活码")
     pl.set_defaults(func=cmd_list)
 
     pt = sub.add_parser("stats", parents=[common], help="统计激活码")
+    pt.add_argument("--project", default=None, help="只统计该项目的激活码")
     pt.set_defaults(func=cmd_stats)
+
+    pp = sub.add_parser("projects", parents=[common], help="列出项目及各项目统计")
+    pp.set_defaults(func=cmd_projects)
 
     ph = sub.add_parser("hash-password", help="生成管理员密码哈希")
     ph.set_defaults(func=cmd_hash_password)

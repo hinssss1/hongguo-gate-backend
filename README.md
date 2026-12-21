@@ -112,10 +112,10 @@ sudo systemctl enable --now hongguo-gate
 
 ## 接口协议（已与 APK 对齐）
 
-`POST /api/activate`
+`POST /api/<slug>/activate`（每个 App 用自己的项目 slug；旧地址 `POST /api/activate` 等价于 `/api/hongguo/activate`）
 
 ```json
-{"code": "HG-XXXX-XXXX", "device_id": "..."}
+{"code": "MY-XXXX-XXXX", "device_id": "..."}
 ```
 
 返回（HTTP 200，业务结果）：
@@ -127,6 +127,7 @@ sudo systemctl enable --now hongguo-gate
 {"ok": false, "message": "激活码格式不正确"}
 ```
 
+项目不存在时 HTTP 404 `{"ok": false, "message": "项目不存在"}`；项目被停用时 HTTP 403 `{"ok": false, "message": "该项目已停用"}`。
 限流时 HTTP 429：`{"ok": false, "message": "请求过于频繁，请稍后再试"}`。
 
 ## 启用 HTTPS（强烈建议）
@@ -184,3 +185,35 @@ python3 test_api.py
 - **环境变量**（Moonbase 后台设置）：`HG_ADMIN_USER=admin`、`HG_ADMIN_PASSWORD_HASH`（必填）、`HG_TRUST_PROXY=1`、`TURSO_DATABASE_URL`、`TURSO_AUTH_TOKEN`（必填，勿提交到仓库）；`DATABASE_URL` 等由 Moonbase 注入，不要自己设。旧的 `HG_ADMIN_TOKEN` 已作废。
 
 仓库版（单文件 + SQLite）与线上版（Flask + Turso）接口协议一致：`POST /api/activate`、`/admin`、`/healthz`。
+
+## 多项目支持（2026-12-22 更新）
+
+一套后台给多个 App 发码，项目保存在 `projects` 表，不写死在代码里：
+
+| slug | 名称 | 码前缀 | 说明 |
+| --- | --- | --- | --- |
+| `hongguo` | 红果 | `HG` | 老项目，老码与旧地址 `/api/activate` 都归它 |
+| `meiyou` | 美柚 | `MY` | 美柚版 APK 用 `/api/meiyou/activate` |
+| 其它 | 后台新建 | 2~4 位大写字母/数字 | 不重复前缀，盐随机生成 |
+
+- 激活码格式 `<前缀>-XXXX-XXXX`，校验和按「前缀 + 码体 + 该项目的盐」计算；盐随项目存库，后台新建项目自动生成。
+- `codes` 表新增 `project` 列，默认 `hongguo`；老库启动时自动 `ALTER TABLE` 补列（Turso 忽略 duplicate column / PostgreSQL 用 `ADD COLUMN IF NOT EXISTS`），老码自动归到 `hongguo`；`projects` 表若为空则写入上面两个默认项目。
+- 核销按 `code + project` 双条件原子更新，红果的码拿到美柚接口只会报「激活码不存在 / 激活码格式不正确」，项目间互不串码。
+- 管理后台：顶部按项目切换（`/admin?p=<slug>`），发码表单带项目下拉框，可新建项目（名称 / slug / 前缀），可对项目单独停用 / 启用（停用后该项目的激活接口返回 403）。
+- 命令行（仓库版单文件）：`python app.py add --project meiyou --count 5`、`list --project`、`stats --project`、`projects`（列项目与统计）。
+- 上线新 App 只需：后台新建项目 → 把新包里的激活地址写成 `https://<域名>/api/<slug>/activate` → 重新打包。若要用非 2~4 位前缀的特殊格式，才需要改代码。
+
+自测新增 `moonbase/test_app.py`（Flask 路由，SQLite 本地模式）与 `moonbase/test_tursostore.py` 的多项目断言：`python test_app.py`、`python test_tursostore.py`、根目录 `python test_api.py`。
+
+## 一机一码：发码时绑定设备号（2026-12-22 更新）
+
+发码时把目标设备的设备号一起填进去，该码就只在那台设备上能激活，用过一次即失效。仍保留不填设备号的通用码（首次激活时把设备号记到 `device_id`）。
+
+- 后台发码表单多了「绑定设备号」多行输入框：**每行一个设备号**（也支持逗号分隔），一行生成一个码，填了它就忽略「数量」。输入会去重、转小写、截断到 128 字符。
+- 绑定结果页直接显示 `激活码  ->  设备号` 对照，复制发给人即可。管理页表格的「使用/绑定设备」列：未使用时显示绑定的设备号并标「（已绑定）」，使用后显示实际激活的设备。
+- 命令行：`python app.py add --project meiyou --device <设备号> --device <设备号> ...`（可重复，每个设备一个码）。
+- 存储复用 `codes.device_id`：发码时写入即绑定；核销 SQL 变成 `WHERE code=? AND project=? AND used_at IS NULL AND (device_id IS NULL OR device_id = ?)`，所以并发下也不会被别的设备抢走。
+- 三种失败提示区分开：`激活码不存在` / `该激活码已被使用` / `该激活码与当前设备不匹配`（码未用但设备号不符）。
+- 设备号来源：App 激活弹窗里的「复制设备号」按钮（Android `Settings.Secure.ANDROID_ID`，16 位十六进制）。
+
+用户拿到包 → 打开 App 激活弹窗 → 点「复制设备号」发给你 → 后台把设备号粘进「绑定设备号」生成一个码 → 把码发给他 → 他激活成功，这个码同时作废；同一个码在别的手机上激活会被拒。

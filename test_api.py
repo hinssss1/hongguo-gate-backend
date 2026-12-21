@@ -190,6 +190,106 @@ def main():
     assert (total, used, unused) == (3, 2, 1), (total, used, unused)
     print("PASS stats:", total, used, unused)
 
+    # 16b. multi-project: default projects seeded
+    projects = app.list_projects(db)
+    slugs = [p[0] for p in projects]
+    assert "hongguo" in slugs and "meiyou" in slugs, slugs
+    print("PASS default projects:", slugs)
+
+    # 16c. admin creates a new project
+    status, hdrs, _, _ = admin.request(
+        "POST", "/admin/project/add",
+        form={"csrf": csrf, "name": "测试App", "slug": "testapp", "prefix": "TT"},
+    )
+    assert status == 303 and hdrs.get("location") == "/admin?p=testapp", (status, hdrs)
+    status, _, _, _ = admin.request(
+        "POST", "/admin/project/add",
+        form={"csrf": csrf, "name": "dup", "slug": "testapp", "prefix": "ZZ"},
+    )
+    assert status == 400, status  # duplicate slug
+    status, _, _, _ = admin.request(
+        "POST", "/admin/project/add",
+        form={"csrf": csrf, "name": "dup", "slug": "dup", "prefix": "TT"},
+    )
+    assert status == 400, status  # duplicate prefix
+    status, _, page, _ = admin.request("GET", "/admin?p=testapp")
+    assert status == 200 and "测试App" in page and "/api/" in page, status
+    print("PASS admin create project")
+
+    # 16d. admin adds codes to project meiyou
+    status, _, page, _ = admin.request(
+        "POST", "/admin/add",
+        form={"csrf": csrf, "count": "2", "note": "美柚批次", "project": "meiyou"},
+    )
+    assert status == 200, status
+    codes_my = sorted(set(re.findall(
+        r"MY-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{4}-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{4}", page)))
+    assert len(codes_my) == 2, codes_my
+    status, _, _, _ = admin.request(
+        "POST", "/admin/add", form={"csrf": csrf, "count": "1", "note": "x", "project": "nope"})
+    assert status == 400, status  # unknown project
+    print("PASS admin add to project:", codes_my)
+
+    def activate_at(path, code, dev):
+        s, _, b, _ = api.request("POST", path, json_body={"code": code, "device_id": dev})
+        return s, json.loads(b)
+
+    # 16e. project-scoped activation
+    status, r = activate_at("/api/meiyou/activate", codes_my[0], "dev-MY-1")
+    assert status == 200 and r["ok"] is True and r.get("token"), r
+    status, r = activate_at("/api/meiyou/activate", codes_my[0], "dev-MY-2")
+    assert status == 200 and r["ok"] is False and r["message"] == "该激活码已被使用", r
+    status, r = activate_at("/api/meiyou/activate", "MY-0000-0000", "dev-MY-3")
+    assert status == 200 and r["ok"] is False and r["message"] == "激活码不存在", r
+    print("PASS /api/meiyou/activate")
+
+    # 16f. isolation: wrong prefix / wrong endpoint
+    status, r = activate_at("/api/meiyou/activate", codes[2], "dev-A")
+    assert status == 200 and r["ok"] is False and r["message"] == "激活码格式不正确", r
+    status, r = activate_at("/api/activate", codes_my[1], "dev-A")
+    assert status == 200 and r["ok"] is False and r["message"] == "激活码格式不正确", r
+    status, r = activate_at("/api/nope/activate", codes[2], "dev-A")
+    assert status == 404 and r["ok"] is False, (status, r)
+    print("PASS project isolation")
+
+    # 16g. disabled project refuses activation
+    status, hdrs, _, _ = admin.request(
+        "POST", "/admin/project/toggle", form={"csrf": csrf, "slug": "meiyou", "enabled": "0"})
+    assert status == 303, status
+    status, r = activate_at("/api/meiyou/activate", codes_my[1], "dev-MY-4")
+    assert status == 403 and r["ok"] is False, (status, r)
+    admin.request("POST", "/admin/project/toggle",
+                  form={"csrf": csrf, "slug": "meiyou", "enabled": "1"})
+    status, r = activate_at("/api/meiyou/activate", codes_my[1], "dev-MY-5")
+    assert status == 200 and r["ok"] is True, r
+    print("PASS disabled project refuses activation")
+
+    # 16h. per-project stats
+    assert app.stats(db, "meiyou") == (2, 2, 0), app.stats(db, "meiyou")
+    assert app.stats(db, "hongguo") == (3, 2, 1), app.stats(db, "hongguo")
+    print("PASS per-project stats")
+
+    # 16i. device-bound codes (一机一码): only the bound device can activate, once
+    status, _, page, _ = admin.request(
+        "POST", "/admin/add",
+        form={"csrf": csrf, "count": "5", "note": "一机一码", "project": "meiyou",
+              "devices": "Dev-Bound-A\nDev-Bound-B\n"},
+    )
+    assert status == 200, status
+    bound_codes = re.findall(r"MY-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{4}-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{4}", page)
+    assert len(bound_codes) == 2, bound_codes  # count ignored when devices given
+    assert "dev-bound-a" in page and "dev-bound-b" in page, page[:400]
+    status, r = activate_at("/api/meiyou/activate", bound_codes[0], "dev-other")
+    assert status == 200 and r["ok"] is False and r["message"] == "该激活码与当前设备不匹配", r
+    status, r = activate_at("/api/meiyou/activate", bound_codes[0], "DEV-BOUND-A")
+    assert status == 200 and r["ok"] is True and r.get("token"), r
+    status, r = activate_at("/api/meiyou/activate", bound_codes[0], "dev-bound-a")
+    assert status == 200 and r["ok"] is False and r["message"] == "该激活码已被使用", r
+    status, r = activate_at("/api/meiyou/activate", bound_codes[1], "dev-bound-b")
+    assert status == 200 and r["ok"] is True, r
+    assert app.stats(db, "meiyou") == (4, 4, 0), app.stats(db, "meiyou")
+    print("PASS device-bound codes")
+
     # 17. logout requires csrf
     status, _, _, _ = admin.request("POST", "/admin/logout", form={"csrf": "bad-token"})
     assert status == 403, status

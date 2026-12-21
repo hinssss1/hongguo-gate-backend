@@ -38,11 +38,23 @@ _OPTIONS = "-c search_path=" + SEARCH_PATH
 _TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS {qualified} (
     code TEXT PRIMARY KEY,
+    project TEXT NOT NULL DEFAULT 'hongguo',
     note TEXT NOT NULL DEFAULT '',
     created_at BIGINT NOT NULL,
     used_at BIGINT,
     device_id TEXT,
     token TEXT
+)
+"""
+
+_PROJECTS_DDL = """
+CREATE TABLE IF NOT EXISTS {qualified} (
+    slug TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at BIGINT NOT NULL
 )
 """
 
@@ -157,8 +169,33 @@ def _ensure_sessions(con, schema):
     return None
 
 
+def _ensure_projects(con, schema):
+    """Create projects table next to codes and seed default projects (migrate only)."""
+    for sch in ([schema] if schema == "hongguo_gate" else [schema, "hongguo_gate"]):
+        qualified = "%s.projects" % sch
+        try:
+            with con.transaction():  # savepoint
+                if sch == "hongguo_gate":
+                    _create_schema_if_missing(con, "hongguo_gate")
+                con.execute(_PROJECTS_DDL.format(qualified=qualified))
+        except psycopg.Error:
+            continue
+        _finish_table(con, qualified, sch)
+        try:
+            with con.transaction():
+                for slug, name, prefix, salt in gate.PROJECT_SEEDS:
+                    con.execute(
+                        "INSERT INTO %s (slug, name, prefix, salt, enabled, created_at) "
+                        "VALUES (%%s, %%s, %%s, %%s, 1, %%s) ON CONFLICT (slug) DO NOTHING" % qualified,
+                        (slug, name, prefix, salt, int(time.time())))
+        except psycopg.Error:
+            pass
+        return qualified
+    return None
+
+
 def init_db():
-    """Create codes + admin_sessions tables. migrate.py only.
+    """Create codes + admin_sessions + projects tables. migrate.py only.
     Returns (codes_qualified, sessions_qualified_or_None)."""
     with _connect() as con:
         pub = con.execute("SELECT to_regclass('public.codes')").fetchone()[0]
@@ -182,25 +219,74 @@ def init_db():
         _finish_table(con, qualified, schema,
                       "CREATE INDEX IF NOT EXISTS codes_created_idx "
                       "ON %s(created_at)" % qualified)
+        # 老库升级：补 project 列（IF NOT EXISTS 幂等）
+        _try(con, "ALTER TABLE %s ADD COLUMN IF NOT EXISTS project TEXT NOT NULL DEFAULT 'hongguo'" % qualified)
+        _try(con, "CREATE INDEX IF NOT EXISTS codes_project_idx ON %s(project, used_at)" % qualified)
+        _ensure_projects(con, schema)
         sessions = _ensure_sessions(con, schema)
         return qualified, sessions
 
 
-# ---------------------------------------------------------------- runtime
-# DML only below this line. No CREATE / DDL of any kind.
+# ---------------------------------------------------------------- 项目
 
-def add_codes(count, note=""):
+def list_projects():
     def _do():
+        with _connect() as con:
+            return con.execute(
+                "SELECT slug, name, prefix, salt, enabled, created_at FROM projects "
+                "ORDER BY created_at, slug").fetchall()
+    return _wrap(_do)
+
+
+def get_project(slug):
+    def _do():
+        with _connect() as con:
+            return con.execute(
+                "SELECT slug, name, prefix, salt, enabled, created_at FROM projects "
+                "WHERE slug = %s", (slug,)).fetchone()
+    return _wrap(_do)
+
+
+def create_project(slug, name, prefix, salt=None):
+    def _do():
+        salt_val = salt or secrets.token_hex(4).upper()
+        with _connect() as con:
+            con.execute(
+                "INSERT INTO projects (slug, name, prefix, salt, enabled, created_at) "
+                "VALUES (%s, %s, %s, %s, 1, %s)",
+                (slug, name, prefix, salt_val, int(time.time())))
+    return _wrap(_do)
+
+
+def set_project_enabled(slug, enabled):
+    def _do():
+        with _connect() as con:
+            cur = con.execute("UPDATE projects SET enabled = %s WHERE slug = %s",
+                              (1 if enabled else 0, slug))
+            return cur.rowcount >= 1
+    return _wrap(_do)
+
+
+# ---------------------------------------------------------------- 激活码
+
+def add_codes(project, count, note="", devices=None):
+    """devices 给出时：按下标为每个码绑定设备（一机一码，该码只能在这台设备上激活）。"""
+    def _do():
+        row = get_project(project)
+        if row is None:
+            raise ValueError("unknown project: %s" % project)
+        prefix, salt = row[2], row[3]
         now = int(time.time())
         out = []
         with _connect() as con:
-            for _ in range(count):
+            for i in range(count):
+                bind = gate.norm_device(devices[i]) if devices and i < len(devices) else ""
                 for _try_i in range(30):
-                    code = gate.gen_code()
+                    code = gate.gen_code(prefix, salt)
                     cur = con.execute(
-                        "INSERT INTO codes (code, note, created_at) VALUES (%s, %s, %s) "
-                        "ON CONFLICT (code) DO NOTHING",
-                        (code, (note or "")[:120], now),
+                        "INSERT INTO codes (code, project, note, created_at, device_id) "
+                        "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (code) DO NOTHING",
+                        (code, project, (note or "")[:120], now, bind or None),
                     )
                     if cur.rowcount == 1:
                         out.append(code)
@@ -211,42 +297,62 @@ def add_codes(count, note=""):
     return _wrap(_do)
 
 
-def redeem(code, device_id):
-    """One-time redemption; atomic UPDATE so concurrency can't double-spend."""
+def redeem(project, code, device_id):
+    """One-time redemption; atomic UPDATE so concurrency can't double-spend.
+    发码时绑定了设备的码（device_id 非空），只有该设备能激活。"""
     def _do():
+        device_id_n = gate.norm_device(device_id)
         token = secrets.token_hex(16)
         now = int(time.time())
         with _connect() as con:
             cur = con.execute(
                 "UPDATE codes SET used_at = %s, device_id = %s, token = %s "
-                "WHERE code = %s AND used_at IS NULL",
-                (now, device_id, token, code),
+                "WHERE code = %s AND project = %s AND used_at IS NULL "
+                "AND (device_id IS NULL OR device_id = %s)",
+                (now, device_id_n, token, code, project, device_id_n),
             )
             if cur.rowcount == 1:
                 return True, "激活成功", token
-            row = con.execute("SELECT used_at FROM codes WHERE code = %s", (code,)).fetchone()
+            row = con.execute(
+                "SELECT used_at FROM codes WHERE code = %s AND project = %s",
+                (code, project)).fetchone()
             if row is None:
                 return False, "激活码不存在", None
-            return False, "该激活码已被使用", None
+            if row[0] is not None:
+                return False, "该激活码已被使用", None
+            return False, "该激活码与当前设备不匹配", None
     return _wrap(_do)
 
 
-def list_codes(limit=200):
+def list_codes(project=None, limit=200):
     def _do():
         with _connect() as con:
+            if project:
+                return con.execute(
+                    "SELECT code, project, note, created_at, used_at, device_id, token FROM codes "
+                    "WHERE project = %s ORDER BY used_at IS NOT NULL, created_at DESC, code LIMIT %s",
+                    (project, limit),
+                ).fetchall()
             return con.execute(
-                "SELECT code, note, created_at, used_at, device_id, token FROM codes "
+                "SELECT code, project, note, created_at, used_at, device_id, token FROM codes "
                 "ORDER BY used_at IS NOT NULL, created_at DESC, code LIMIT %s",
                 (limit,),
             ).fetchall()
     return _wrap(_do)
 
 
-def stats():
+def stats(project=None):
     def _do():
         with _connect() as con:
-            total = con.execute("SELECT COUNT(*) FROM codes").fetchone()[0]
-            used = con.execute("SELECT COUNT(*) FROM codes WHERE used_at IS NOT NULL").fetchone()[0]
+            if project:
+                total = con.execute("SELECT COUNT(*) FROM codes WHERE project = %s",
+                                    (project,)).fetchone()[0]
+                used = con.execute(
+                    "SELECT COUNT(*) FROM codes WHERE project = %s AND used_at IS NOT NULL",
+                    (project,)).fetchone()[0]
+            else:
+                total = con.execute("SELECT COUNT(*) FROM codes").fetchone()[0]
+                used = con.execute("SELECT COUNT(*) FROM codes WHERE used_at IS NOT NULL").fetchone()[0]
         return total, used, total - used
     return _wrap(_do)
 

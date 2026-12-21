@@ -98,29 +98,88 @@ def _exec(sql, args=()):
 def init_db():
     _pipeline([
         ("CREATE TABLE IF NOT EXISTS codes ("
-         "code TEXT PRIMARY KEY, note TEXT NOT NULL DEFAULT '', "
+         "code TEXT PRIMARY KEY, project TEXT NOT NULL DEFAULT 'hongguo', "
+         "note TEXT NOT NULL DEFAULT '', "
          "created_at INTEGER NOT NULL, used_at INTEGER, "
          "device_id TEXT, token TEXT)", []),
         ("CREATE TABLE IF NOT EXISTS admin_sessions ("
          "session_hash TEXT PRIMARY KEY, created_at INTEGER NOT NULL, "
          "expires_at INTEGER NOT NULL)", []),
+        ("CREATE TABLE IF NOT EXISTS projects ("
+         "slug TEXT PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL, "
+         "salt TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, "
+         "created_at INTEGER NOT NULL)", []),
         ("CREATE INDEX IF NOT EXISTS codes_created_idx ON codes(created_at)", []),
         ("CREATE INDEX IF NOT EXISTS admin_sessions_expires_idx "
          "ON admin_sessions(expires_at)", []),
     ])
-    return "codes", "admin_sessions"
+    # 老库升级：已有 codes 表若没有 project 列就补上（重复列错误忽略）
+    try:
+        _exec("ALTER TABLE codes ADD COLUMN project TEXT NOT NULL DEFAULT 'hongguo'")
+    except DatabaseUnavailable as e:
+        if "duplicate column" not in str(e).lower():
+            raise
+    _exec("CREATE INDEX IF NOT EXISTS codes_project_idx ON codes(project, used_at)")
+    now = int(time.time())
+    for slug, name, prefix, salt in gate.PROJECT_SEEDS:
+        _exec("INSERT INTO projects (slug, name, prefix, salt, enabled, created_at) "
+              "VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT (slug) DO NOTHING",
+              (slug, name, prefix, salt, now))
+    return "codes", "admin_sessions", "projects"
 
 
-def add_codes(count, note=""):
+# ---------------------------------------------------------------- 项目
+
+def list_projects():
+    rows, _ = _exec(
+        "SELECT slug, name, prefix, salt, enabled, created_at FROM projects "
+        "ORDER BY created_at, slug")
+    return rows
+
+
+def get_project(slug):
+    rows, _ = _exec(
+        "SELECT slug, name, prefix, salt, enabled, created_at FROM projects WHERE slug = ?",
+        (slug,))
+    return rows[0] if rows else None
+
+
+def create_project(slug, name, prefix, salt=None):
+    salt = salt or secrets.token_hex(4).upper()
+    try:
+        _exec("INSERT INTO projects (slug, name, prefix, salt, enabled, created_at) "
+              "VALUES (?, ?, ?, ?, 1, ?)",
+              (slug, name, prefix, salt, int(time.time())))
+    except DatabaseUnavailable as e:
+        if "unique" in str(e).lower():
+            raise ValueError("project already exists: %s" % slug) from e
+        raise
+
+
+def set_project_enabled(slug, enabled):
+    _, affected = _exec("UPDATE projects SET enabled = ? WHERE slug = ?",
+                        (1 if enabled else 0, slug))
+    return affected >= 1
+
+
+# ---------------------------------------------------------------- 激活码
+
+def add_codes(project, count, note="", devices=None):
+    """devices 给出时：按下标为每个码绑定设备（一机一码，该码只能在这台设备上激活）。"""
+    row = get_project(project)
+    if row is None:
+        raise ValueError("unknown project: %s" % project)
+    prefix, salt = row[2], row[3]
     now = int(time.time())
     out = []
-    for _ in range(count):
+    for i in range(count):
+        bind = gate.norm_device(devices[i]) if devices and i < len(devices) else ""
         for _try in range(30):
-            code = gate.gen_code()
+            code = gate.gen_code(prefix, salt)
             _, affected = _exec(
-                "INSERT INTO codes (code, note, created_at) VALUES (?, ?, ?) "
-                "ON CONFLICT (code) DO NOTHING",
-                (code, (note or "")[:120], now))
+                "INSERT INTO codes (code, project, note, created_at, device_id) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT (code) DO NOTHING",
+                (code, project, (note or "")[:120], now, bind or None))
             if affected == 1:
                 out.append(code)
                 break
@@ -129,34 +188,52 @@ def add_codes(count, note=""):
     return out
 
 
-def redeem(code, device_id):
-    token = secrets.token_hex(16)
+def redeem(project, code, device_id):
+    device_id = gate.norm_device(device_id)
+    token = os.urandom(16).hex()
     now = int(time.time())
     _, affected = _exec(
         "UPDATE codes SET used_at = ?, device_id = ?, token = ? "
-        "WHERE code = ? AND used_at IS NULL",
-        (now, device_id, token, code))
+        "WHERE code = ? AND project = ? AND used_at IS NULL "
+        "AND (device_id IS NULL OR device_id = ?)",
+        (now, device_id, token, code, project, device_id))
     if affected == 1:
         return True, "激活成功", token
-    rows, _ = _exec("SELECT used_at FROM codes WHERE code = ?", (code,))
+    rows, _ = _exec(
+        "SELECT used_at, device_id FROM codes WHERE code = ? AND project = ?", (code, project))
     if not rows:
         return False, "激活码不存在", None
-    return False, "该激活码已被使用", None
+    if rows[0][0] is not None:
+        return False, "该激活码已被使用", None
+    return False, "该激活码与当前设备不匹配", None
 
 
-def list_codes(limit=200):
-    rows, _ = _exec(
-        "SELECT code, note, created_at, used_at, device_id, token FROM codes "
-        "ORDER BY used_at IS NOT NULL, created_at DESC, code LIMIT ?",
-        (int(limit),))
+def list_codes(project=None, limit=200):
+    if project:
+        rows, _ = _exec(
+            "SELECT code, project, note, created_at, used_at, device_id, token FROM codes "
+            "WHERE project = ? "
+            "ORDER BY used_at IS NOT NULL, created_at DESC, code LIMIT ?",
+            (project, int(limit)))
+    else:
+        rows, _ = _exec(
+            "SELECT code, project, note, created_at, used_at, device_id, token FROM codes "
+            "ORDER BY used_at IS NOT NULL, created_at DESC, code LIMIT ?",
+            (int(limit),))
     return rows
 
 
-def stats():
-    (total_rows, _), (used_rows, _) = _pipeline([
-        ("SELECT COUNT(*) FROM codes", []),
-        ("SELECT COUNT(*) FROM codes WHERE used_at IS NOT NULL", []),
-    ])
+def stats(project=None):
+    if project:
+        (total_rows, _), (used_rows, _) = _pipeline([
+            ("SELECT COUNT(*) FROM codes WHERE project = ?", [project]),
+            ("SELECT COUNT(*) FROM codes WHERE project = ? AND used_at IS NOT NULL", [project]),
+        ])
+    else:
+        (total_rows, _), (used_rows, _) = _pipeline([
+            ("SELECT COUNT(*) FROM codes", []),
+            ("SELECT COUNT(*) FROM codes WHERE used_at IS NOT NULL", []),
+        ])
     total, used = total_rows[0][0], used_rows[0][0]
     return total, used, total - used
 
