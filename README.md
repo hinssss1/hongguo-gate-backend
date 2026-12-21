@@ -169,3 +169,17 @@ python3 test_api.py
 - 定期备份 `data/codes.db`；删除数据库等于清空全部激活码。
 - 每个激活码只能成功使用一次；用户清数据/重装后需要新码。
 - 后台日志不打印完整激活码（中间用 `***` 遮蔽），也不打印密码。
+
+## Moonbase 线上部署版（2026-12-18，与仓库版的差异）
+
+线上运行在 Moonbase 免费档（https://hongguo-gate.moonbase.host），不是仓库里的单文件版，部署时做过以下改造，新增功能请注意兼容：
+
+- **框架**：Moonbase 的 Python 只支持 Flask/Django/FastAPI，不支持自定义 `python main.py`，所以加了 Flask 包装层（`app.py` 为入口，核心逻辑在 `gate.py`），依赖见 `requirements.txt`（Flask + psycopg）。
+- **存储**：激活码存在 Moonbase 托管 PostgreSQL（免费档自带，`moonbase.json` 里声明），重启/休眠唤醒/重新部署都不丢；无 `DATABASE_URL` 时才回退本地 SQLite（仅本地开发，Moonbase 上是临时的）。注意：切换到 PostgreSQL 之前 SQLite 里已生成的码没有迁移。
+- **建表方式**：运行时数据库用户没有 CREATE 权限，建表只能走 `moonbase.json` 的 migrate 钩子（`migrate.py`，部署时执行）；应用启动绝不执行 CREATE，运行时只做 DML。新增表也要加进 migrate，否则线上会 503。
+- **会话持久化**：管理会话存在 PostgreSQL 的 `admin_sessions` 表（只存 Cookie 的 SHA-256 哈希），解决多 worker/重启后“刷新就退出登录”；Cookie 为 HttpOnly+Secure+SameSite=Lax、Path=/admin、8 小时，CSRF 与登录限速保留。
+- **健康检查**：`/healthz` 返回 `storage` 字段，`postgres` 表示持久化正常。
+- **保活**：Moonbase 免费档闲置约 30 分钟休眠，外部每 9 分钟 ping `https://hongguo-gate.moonbase.host/__moonbase__/wake` 保活（光 ping `/healthz` 唤不醒，必须调 wake 接口）。
+- **环境变量**（Moonbase 后台设置）：`HG_ADMIN_USER=admin`、`HG_ADMIN_PASSWORD_HASH`（必填）、`HG_TRUST_PROXY=1`；`DATABASE_URL` 等由 Moonbase 注入，不要自己设。旧的 `HG_ADMIN_TOKEN` 已作废。
+
+仓库版（单文件 + SQLite）与线上版（Flask + PostgreSQL）接口协议一致：`POST /api/activate`、`/admin`、`/healthz`。
