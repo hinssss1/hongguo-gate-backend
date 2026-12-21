@@ -42,10 +42,12 @@ DEFAULT_PROJECT = os.environ.get("HG_DEFAULT_PROJECT", "hongguo")
 PROJECT_SEEDS = (
     ("hongguo", "红果", "HG", "HG2026"),
     ("meiyou", "美柚", "MY", "MY2026"),
+    ("llk", "连连看", "LLK", "LLK2026"),
 )
 SLUG_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
 PREFIX_RE = re.compile(r"^[A-Z0-9]{2,4}$")
 ACTIVATE_PATH_RE = re.compile(r"^/api/([a-z0-9_-]{1,24})/activate$")
+VERIFY_PATH_RE = re.compile(r"^/api/([a-z0-9_-]{1,24})/verify$")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DB = os.path.join(BASE_DIR, "data", "codes.db")
@@ -323,6 +325,53 @@ def redeem(db_path, code, device_id, project=DEFAULT_PROJECT):
         except Exception:
             pass
         raise
+    finally:
+        con.close()
+
+
+def verify_code(db_path, code, device_id, token, project=DEFAULT_PROJECT):
+    """联网校验：激活码是否由这台设备激活、凭证是否一致。只读，不消耗码。"""
+    device_id = _norm_device(device_id)
+    token = token.strip() if isinstance(token, str) else ""
+    con = connect(db_path)
+    try:
+        row = con.execute(
+            "SELECT used_at, device_id, token FROM codes WHERE code = ? AND project = ?",
+            (code, project),
+        ).fetchone()
+    finally:
+        con.close()
+    if row is None:
+        return False, "激活码不存在"
+    if row[0] is None:
+        return False, "该激活码尚未激活"
+    if (row[1] or "") != device_id:
+        return False, "该激活码已绑定其他设备"
+    if not token or not row[2] or not hmac.compare_digest(str(row[2]), token):
+        return False, "激活凭证无效"
+    return True, "有效"
+
+
+def reset_code(db_path, code, project=DEFAULT_PROJECT):
+    """解绑：清空使用状态与设备绑定，让该码可以重新激活（换电脑用）。"""
+    con = connect(db_path)
+    try:
+        cur = con.execute(
+            "UPDATE codes SET used_at = NULL, device_id = NULL, token = NULL "
+            "WHERE code = ? AND project = ?",
+            (code, project),
+        )
+        return cur.rowcount == 1
+    finally:
+        con.close()
+
+
+def delete_code(db_path, code, project=DEFAULT_PROJECT):
+    """作废：删除激活码记录，之后激活与联网校验都会失败。"""
+    con = connect(db_path)
+    try:
+        cur = con.execute("DELETE FROM codes WHERE code = ? AND project = ?", (code, project))
+        return cur.rowcount == 1
     finally:
         con.close()
 
@@ -618,16 +667,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         m = ACTIVATE_PATH_RE.match(path)
+        mv = VERIFY_PATH_RE.match(path)
         if path == "/api/activate":
             self._handle_activate(DEFAULT_PROJECT)
         elif m:
             self._handle_activate(m.group(1))
+        elif path == "/api/verify":
+            self._handle_verify(DEFAULT_PROJECT)
+        elif mv:
+            self._handle_verify(mv.group(1))
         elif path == "/admin/login":
             self._handle_admin_login()
         elif path == "/admin/logout":
             self._handle_admin_logout()
         elif path == "/admin/add":
             self._handle_admin_add()
+        elif path == "/admin/reset":
+            self._handle_admin_reset()
+        elif path == "/admin/delete":
+            self._handle_admin_delete()
         elif path == "/admin/project/add":
             self._handle_admin_project_add()
         elif path == "/admin/project/toggle":
@@ -672,6 +730,46 @@ class Handler(BaseHTTPRequestHandler):
         self._log_attempt(ip, code, "ok" if ok else message)
         if ok:
             self.send_json(200, {"ok": True, "message": message, "token": token})
+        else:
+            self.send_json(200, {"ok": False, "message": message})
+
+    def _handle_verify(self, project=DEFAULT_PROJECT):
+        row = get_project(self.db_path, project)
+        if row is None:
+            self.send_json(404, {"ok": False, "message": "项目不存在"})
+            return
+        if not row[4]:
+            self.send_json(403, {"ok": False, "message": "该项目已停用"})
+            return
+        ip = self.client_ip()
+        if not self.limiter.allow(project + "|verify|" + ip):
+            self.send_json(429, {"ok": False, "message": "请求过于频繁，请稍后再试"})
+            return
+        raw = self.read_body(4096)
+        if raw is None:
+            self.send_json(400, {"ok": False, "message": "请求格式不正确"})
+            return
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            self.send_json(400, {"ok": False, "message": "请求格式不正确"})
+            return
+        if not isinstance(payload, dict):
+            self.send_json(400, {"ok": False, "message": "请求格式不正确"})
+            return
+        code = normalize_code(payload.get("code"))
+        device_id = payload.get("device_id")
+        token = payload.get("token")
+        if not isinstance(device_id, str):
+            device_id = ""
+        if not isinstance(token, str):
+            token = ""
+        if not code_re(row[2]).match(code):
+            self.send_json(200, {"ok": False, "message": "激活码格式不正确"})
+            return
+        ok, message = verify_code(self.db_path, code, device_id.strip()[:128], token, project)
+        if ok:
+            self.send_json(200, {"ok": True, "message": message})
         else:
             self.send_json(200, {"ok": False, "message": message})
 
@@ -776,6 +874,32 @@ class Handler(BaseHTTPRequestHandler):
         ) % (html.escape(prow[1]), len(codes), block, tail, html.escape(project))
         self.send_html(200, self._page("生成成功", body))
 
+    def _handle_admin_reset(self):
+        got = self._admin_form_ok()
+        if got is None:
+            return
+        _csrf, form = got
+        code = normalize_code(form.get("code", [""])[0])
+        project = form.get("project", [""])[0].strip().lower() or DEFAULT_PROJECT
+        if not reset_code(self.db_path, code, project):
+            self.send_html(404, self._page("参数错误", "<p>激活码不存在。</p>"))
+            return
+        log.info("admin reset code=%s project=%s", code, project)
+        self.send_redirect("/admin?p=" + project)
+
+    def _handle_admin_delete(self):
+        got = self._admin_form_ok()
+        if got is None:
+            return
+        _csrf, form = got
+        code = normalize_code(form.get("code", [""])[0])
+        project = form.get("project", [""])[0].strip().lower() or DEFAULT_PROJECT
+        if not delete_code(self.db_path, code, project):
+            self.send_html(404, self._page("参数错误", "<p>激活码不存在。</p>"))
+            return
+        log.info("admin delete code=%s project=%s", code, project)
+        self.send_redirect("/admin?p=" + project)
+
     def _admin_form_ok(self):
         """校验管理员登录 + CSRF，返回 (csrf, form) 或 None（已发送响应）。"""
         if not self._admin_configured():
@@ -879,20 +1003,36 @@ class Handler(BaseHTTPRequestHandler):
             total, used, unused = stats(self.db_path)
         rows = list_codes(self.db_path, 300, project or None)
         trs = []
+        csrf_attr = html.escape(csrf, quote=True)
         for code, proj, note, created_at, used_at, device_id, _token in rows:
             state = "<b style=\"color:#c62828\">已使用</b>" if used_at else "<b style=\"color:#2e7d32\">未使用</b>"
             dev = html.escape(device_id or "")
             if dev and not used_at:
                 dev += " <span style=\"color:#888\">（已绑定）</span>"
+            c_attr = html.escape(code, quote=True)
+            p_attr = html.escape(proj or "", quote=True)
+            act = (
+                '<form method="post" action="/admin/reset" style="display:inline">'
+                '<input type="hidden" name="csrf" value="%s">'
+                '<input type="hidden" name="code" value="%s">'
+                '<input type="hidden" name="project" value="%s">'
+                '<button type="submit" style="padding:2px 6px;font-size:12px" title="清空绑定设备与使用状态，允许重新激活（换电脑用）">解绑</button></form> '
+                '<form method="post" action="/admin/delete" style="display:inline" '
+                'onsubmit="return confirm(\'确定作废这个激活码？\')">'
+                '<input type="hidden" name="csrf" value="%s">'
+                '<input type="hidden" name="code" value="%s">'
+                '<input type="hidden" name="project" value="%s">'
+                '<button type="submit" style="padding:2px 6px;font-size:12px;background:#666">作废</button></form>'
+                % (csrf_attr, c_attr, p_attr, csrf_attr, c_attr, p_attr)
+            )
             trs.append(
-                "<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+                "<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
                 % (
                     html.escape(code), html.escape(proj or ""), state, html.escape(note or ""),
                     html.escape(fmt_time(used_at)), dev,
-                    html.escape(fmt_time(created_at)),
+                    html.escape(fmt_time(created_at)), act,
                 )
             )
-        csrf_attr = html.escape(csrf, quote=True)
         bold = ' style="font-weight:bold"'
         tabs = ['<a href="/admin"%s>全部</a>' % (bold if not project else "")]
         opts = []
@@ -921,15 +1061,15 @@ class Handler(BaseHTTPRequestHandler):
             "项目 <select name=\"project\">%s</select> "
             "数量 <input type=\"number\" name=\"count\" value=\"5\" min=\"1\" max=\"500\" style=\"width:90px\">"
             "备注 <input type=\"text\" name=\"note\" placeholder=\"批次说明\" maxlength=\"120\">"
-            "<div>绑定设备号（选填，每行一个；填了就按设备号一机一码，数量自动取行数）<br>"
+            "<div>绑定设备号（选填；留空则首次激活的设备自动绑定，一码一机）<br>"
             "<textarea name=\"devices\" rows=\"2\" style=\"width:100%%;max-width:640px;padding:6px;border:1px solid #bbb;border-radius:4px\" "
-            "placeholder=\"把用户激活弹窗里「复制设备号」的内容粘到这里，每行一个\"></textarea></div>"
+            "placeholder=\"每行一个设备号（也可留空）\"></textarea></div>"
             "<button type=\"submit\">生成激活码</button></form>"
             "<form method=\"post\" action=\"/admin/logout\" style=\"margin:12px 0\">"
             "<input type=\"hidden\" name=\"csrf\" value=\"%s\">"
             "<button type=\"submit\" style=\"background:#666\">退出登录</button></form>"
             "<h3>最近 300 个激活码</h3>"
-            "<table><tr><th>激活码</th><th>项目</th><th>状态</th><th>备注</th><th>使用时间</th><th>绑定/使用设备</th><th>创建时间</th></tr>%s</table>"
+            "<table><tr><th>激活码</th><th>项目</th><th>状态</th><th>备注</th><th>使用时间</th><th>绑定/使用设备</th><th>创建时间</th><th>操作</th></tr>%s</table>"
             "<h3>项目</h3><ul style=\"padding-left:18px\">%s</ul>"
             "<h3>新建项目</h3>"
             "<form method=\"post\" action=\"/admin/project/add\">"
@@ -938,7 +1078,8 @@ class Handler(BaseHTTPRequestHandler):
             "slug <input type=\"text\" name=\"slug\" placeholder=\"meiyou\" maxlength=\"24\" style=\"width:110px\" required>"
             "码前缀 <input type=\"text\" name=\"prefix\" placeholder=\"MY\" maxlength=\"4\" style=\"width:70px\" required>"
             "<button type=\"submit\">新建项目</button></form>"
-            "<p style=\"color:#888;font-size:12px\">提示：新项目的激活接口为 /api/&lt;slug&gt;/activate，校验盐自动生成。生产环境请通过 HTTPS 访问管理页。</p>"
+            "<p style=\"color:#888;font-size:12px\">提示：新项目的激活接口为 /api/&lt;slug&gt;/activate，校验接口为 /api/&lt;slug&gt;/verify；"
+            "解绑=清空设备绑定和使用状态（允许重新激活，换电脑用）；作废=删除该码，客户端联网校验立即失效。生产环境请通过 HTTPS 访问管理页。</p>"
         ) % (total, used, unused, csrf_attr, "".join(opts), csrf_attr, "".join(trs),
              "".join(proj_rows), csrf_attr)
         return self._page("激活码管理", body)

@@ -20,6 +20,7 @@ DDL / DML split (important):
   the table wherever migrate put it, and raises TableMissing (instead of
   crashing) if migrate has not created it yet.
 """
+import hmac
 import os
 import secrets
 import socket
@@ -321,6 +322,49 @@ def redeem(project, code, device_id):
             if row[0] is not None:
                 return False, "该激活码已被使用", None
             return False, "该激活码与当前设备不匹配", None
+    return _wrap(_do)
+
+
+def verify_code(project, code, device_id, token):
+    """联网校验：激活码是否由这台设备激活、凭证是否一致。只读，不消耗码。"""
+    def _do():
+        device_id_n = gate.norm_device(device_id)
+        token_n = token.strip() if isinstance(token, str) else ""
+        with _connect() as con:
+            row = con.execute(
+                "SELECT used_at, device_id, token FROM codes WHERE code = %s AND project = %s",
+                (code, project)).fetchone()
+        if row is None:
+            return False, "激活码不存在"
+        used_at, db_dev, db_token = row[0], row[1], row[2]
+        if used_at is None:
+            return False, "该激活码尚未激活"
+        if (db_dev or "") != device_id_n:
+            return False, "该激活码已绑定其他设备"
+        if not token_n or not db_token or not hmac.compare_digest(str(db_token), token_n):
+            return False, "激活凭证无效"
+        return True, "有效"
+    return _wrap(_do)
+
+
+def reset_code(project, code):
+    """解绑：清空使用状态与设备绑定，让该码可以重新激活（换电脑用）。"""
+    def _do():
+        with _connect() as con:
+            cur = con.execute(
+                "UPDATE codes SET used_at = NULL, device_id = NULL, token = NULL "
+                "WHERE code = %s AND project = %s", (code, project))
+            return cur.rowcount >= 1
+    return _wrap(_do)
+
+
+def delete_code(project, code):
+    """作废：删除激活码记录，之后激活与联网校验都会失败。"""
+    def _do():
+        with _connect() as con:
+            cur = con.execute(
+                "DELETE FROM codes WHERE code = %s AND project = %s", (code, project))
+            return cur.rowcount >= 1
     return _wrap(_do)
 
 

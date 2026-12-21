@@ -290,6 +290,49 @@ def main():
     assert app.stats(db, "meiyou") == (4, 4, 0), app.stats(db, "meiyou")
     print("PASS device-bound codes")
 
+    # 16j. verify / reset / delete（联网校验 + 解绑 + 作废）
+    def verify_at(path, code, dev, token):
+        s, _, b, _ = api.request("POST", path, json_body={"code": code, "device_id": dev, "token": token})
+        return s, json.loads(b)
+
+    status, _, page, _ = admin.request(
+        "POST", "/admin/add", form={"csrf": csrf, "count": "1", "note": "verify", "project": "hongguo"})
+    assert status == 200, status
+    vcode = re.findall(r"HG-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{4}-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{4}", page)[0]
+    status, r = verify_at("/api/hongguo/verify", vcode, "dev-v1", "nope")
+    assert status == 200 and r["ok"] is False and r["message"] == "该激活码尚未激活", r
+    status, r = activate_at("/api/hongguo/activate", vcode, "dev-v1")
+    assert status == 200 and r["ok"] is True and r.get("token"), r
+    vtoken = r["token"]
+    status, r = verify_at("/api/hongguo/verify", vcode, "dev-v1", vtoken)
+    assert status == 200 and r["ok"] is True, r
+    status, r = verify_at("/api/verify", vcode, "dev-v1", vtoken)
+    assert status == 200 and r["ok"] is True, r
+    status, r = verify_at("/api/hongguo/verify", vcode, "dev-v2", vtoken)
+    assert status == 200 and r["ok"] is False and r["message"] == "该激活码已绑定其他设备", r
+    status, r = verify_at("/api/hongguo/verify", vcode, "dev-v1", "bad-token")
+    assert status == 200 and r["ok"] is False and r["message"] == "激活凭证无效", r
+    status, r = verify_at("/api/hongguo/verify", "HG-0000-0000", "dev-v1", vtoken)
+    assert status == 200 and r["ok"] is False and r["message"] == "激活码不存在", r
+    status, hdrs, _, _ = admin.request(
+        "POST", "/admin/reset", form={"csrf": csrf, "code": vcode, "project": "hongguo"})
+    assert status == 303 and hdrs.get("location") == "/admin?p=hongguo", (status, hdrs)
+    status, r = verify_at("/api/hongguo/verify", vcode, "dev-v1", vtoken)
+    assert status == 200 and r["ok"] is False and r["message"] == "该激活码尚未激活", r
+    status, r = activate_at("/api/hongguo/activate", vcode, "dev-v2")
+    assert status == 200 and r["ok"] is True, r
+    status, hdrs, _, _ = admin.request(
+        "POST", "/admin/delete", form={"csrf": csrf, "code": vcode, "project": "hongguo"})
+    assert status == 303 and hdrs.get("location") == "/admin?p=hongguo", (status, hdrs)
+    status, r = verify_at("/api/hongguo/verify", vcode, "dev-v2", "x")
+    assert status == 200 and r["ok"] is False and r["message"] == "激活码不存在", r
+    status, r = activate_at("/api/hongguo/activate", vcode, "dev-v3")
+    assert status == 200 and r["ok"] is False and r["message"] == "激活码不存在", r
+    status, _, _, _ = admin.request(
+        "POST", "/admin/reset", form={"csrf": "bad", "code": vcode, "project": "hongguo"})
+    assert status == 403, status
+    print("PASS verify / reset / delete")
+
     # 17. logout requires csrf
     status, _, _, _ = admin.request("POST", "/admin/logout", form={"csrf": "bad-token"})
     assert status == 403, status

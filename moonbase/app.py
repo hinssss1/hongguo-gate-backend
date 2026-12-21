@@ -93,6 +93,12 @@ def _add_codes(project, count, note, devices=None):
             else gate.add_codes(DB, count, note, project, devices))
 def _redeem(project, code, device):
     return STORE.redeem(project, code, device) if STORE else gate.redeem(DB, code, device, project)
+def _verify_code(project, code, device, token):
+    return STORE.verify_code(project, code, device, token) if STORE else gate.verify_code(DB, code, device, token, project)
+def _reset_code(project, code):
+    return STORE.reset_code(project, code) if STORE else gate.reset_code(DB, code, project)
+def _delete_code(project, code):
+    return STORE.delete_code(project, code) if STORE else gate.delete_code(DB, code, project)
 def _list_projects():
     return STORE.list_projects() if STORE else gate.list_projects(DB)
 def _get_project(slug):
@@ -248,16 +254,31 @@ def _admin_page(project=""):
         total, used, unused = _stats()
     rows = _list_codes(300, project or None)
     trs = []
+    csrf = _csrf(_session_hash())
     for code, proj, note, created_at, used_at, device_id, _t in rows:
         state = '<b style="color:#c62828">已使用</b>' if used_at else '<b style="color:#2e7d32">未使用</b>'
         dev = html.escape(device_id or "")
         if dev and not used_at:
             dev += ' <span style="color:#888">（已绑定）</span>'
-        trs.append("<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+        c_attr = html.escape(code, quote=True)
+        p_attr = html.escape(proj or "", quote=True)
+        act = (
+            '<form method="post" action="/admin/reset" style="display:inline">'
+            '<input type="hidden" name="csrf" value="%s">'
+            '<input type="hidden" name="code" value="%s">'
+            '<input type="hidden" name="project" value="%s">'
+            '<button type="submit" style="padding:2px 6px;font-size:12px" title="清空绑定设备与使用状态，允许重新激活（换电脑用）">解绑</button></form> '
+            '<form method="post" action="/admin/delete" style="display:inline" '
+            'onsubmit="return confirm(\'确定作废这个激活码？\')">'
+            '<input type="hidden" name="csrf" value="%s">'
+            '<input type="hidden" name="code" value="%s">'
+            '<input type="hidden" name="project" value="%s">'
+            '<button type="submit" style="padding:2px 6px;font-size:12px;background:#666">作废</button></form>'
+            % (csrf, c_attr, p_attr, csrf, c_attr, p_attr))
+        trs.append("<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
             html.escape(code), html.escape(proj or ""), state, html.escape(note or ""),
             html.escape(gate.fmt_time(used_at)), dev,
-            html.escape(gate.fmt_time(created_at))))
-    csrf = _csrf(_session_hash())
+            html.escape(gate.fmt_time(created_at)), act))
     bold = ' style="font-weight:bold"'
     tabs = ['<a href="/admin"%s>全部</a>' % (bold if not project else "")]
     opts = []
@@ -285,15 +306,15 @@ def _admin_page(project=""):
         '项目 <select name="project">%s</select> '
         '数量 <input type="number" name="count" value="5" min="1" max="500" style="width:90px">'
         '备注 <input type="text" name="note" placeholder="批次说明" maxlength="120">'
-        '<div>绑定设备号（选填，每行一个；填了就按设备号一机一码，数量自动取行数）<br>'
+        '<div>绑定设备号（选填；留空则首次激活的设备自动绑定，一码一机）<br>'
         '<textarea name="devices" rows="2" style="width:100%%;max-width:640px;padding:6px;border:1px solid #bbb;border-radius:4px" '
-        'placeholder="把用户激活弹窗里「复制设备号」的内容粘到这里，每行一个"></textarea></div>'
+        'placeholder="每行一个设备号（也可留空）"></textarea></div>'
         '<button type="submit">生成激活码</button></form>'
         '<form method="post" action="/admin/logout" style="margin-top:8px">'
         '<input type="hidden" name="csrf" value="%s">'
         '<button type="submit" style="background:#666">退出登录</button></form>'
         '<h3>最近 300 个激活码</h3>'
-        '<table><tr><th>激活码</th><th>项目</th><th>状态</th><th>备注</th><th>使用时间</th><th>绑定/使用设备</th><th>创建时间</th></tr>%s</table>'
+        '<table><tr><th>激活码</th><th>项目</th><th>状态</th><th>备注</th><th>使用时间</th><th>绑定/使用设备</th><th>创建时间</th><th>操作</th></tr>%s</table>'
         '<h3>项目</h3><ul style="padding-left:18px">%s</ul>'
         '<h3>新建项目</h3>'
         '<form method="post" action="/admin/project/add">'
@@ -302,7 +323,8 @@ def _admin_page(project=""):
         'slug <input type="text" name="slug" placeholder="meiyou" maxlength="24" style="width:110px" required>'
         '码前缀 <input type="text" name="prefix" placeholder="MY" maxlength="4" style="width:70px" required>'
         '<button type="submit">新建项目</button></form>'
-        '<p style="color:#888;font-size:12px">提示：新项目的激活接口为 /api/&lt;slug&gt;/activate，校验盐自动生成。</p>'
+        '<p style="color:#888;font-size:12px">提示：新项目的激活接口为 /api/&lt;slug&gt;/activate，校验接口为 /api/&lt;slug&gt;/verify；'
+        '解绑=清空设备绑定和使用状态（允许重新激活，换电脑用）；作废=删除该码，客户端联网校验立即失效。</p>'
     ) % (total, used, unused, csrf, "".join(opts), csrf, "".join(trs),
          "".join(proj_rows), csrf)
     return _page("激活码管理", body)
@@ -351,6 +373,41 @@ def _activate_for(slug):
     except DB_ERRORS:
         return jsonify(ok=False, message="服务初始化中，请稍后重试"), 503
     return jsonify(ok=True, message=msg, token=token) if ok else jsonify(ok=False, message=msg)
+
+@app.route("/api/verify", methods=["POST"])
+def verify():
+    return _verify_for(DEFAULT_PROJECT)
+
+@app.route("/api/<slug>/verify", methods=["POST"])
+def verify_project(slug):
+    if not gate.SLUG_RE.match(slug):
+        return jsonify(ok=False, message="项目不存在"), 404
+    return _verify_for(slug)
+
+def _verify_for(slug):
+    try:
+        project = _get_project(slug)
+    except DB_ERRORS:
+        return jsonify(ok=False, message="服务初始化中，请稍后重试"), 503
+    if project is None:
+        return jsonify(ok=False, message="项目不存在"), 404
+    if not project[4]:
+        return jsonify(ok=False, message="该项目已停用"), 403
+    if not limiter.allow(slug + "|verify|" + _ip()):
+        return jsonify(ok=False, message="请求过于频繁，请稍后再试"), 429
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(ok=False, message="请求格式不正确"), 400
+    code = gate.normalize_code(payload.get("code"))
+    device = payload.get("device_id") if isinstance(payload.get("device_id"), str) else ""
+    token = payload.get("token") if isinstance(payload.get("token"), str) else ""
+    if not gate.code_re(project[2]).match(code):
+        return jsonify(ok=False, message="激活码格式不正确")
+    try:
+        ok, msg = _verify_code(slug, code, device.strip()[:128], token)
+    except DB_ERRORS:
+        return jsonify(ok=False, message="服务初始化中，请稍后重试"), 503
+    return jsonify(ok=True, message=msg) if ok else jsonify(ok=False, message=msg)
 
 @app.route("/admin")
 def admin():
@@ -496,6 +553,33 @@ def admin_project_toggle():
     except DB_ERRORS:
         return _page("服务初始化中", "<p>数据库尚未就绪（迁移未完成），请稍后重试。</p>"), 503
     return redirect("/admin?p=" + slug, code=303)
+
+def _admin_code_action(data, action):
+    code = gate.normalize_code(data.get("code"))
+    project = str(data.get("project") or "").strip().lower() or DEFAULT_PROJECT
+    if not code:
+        return _page("参数错误", "<p>激活码不能为空。</p>"), 400
+    try:
+        ok = action(project, code)
+    except DB_ERRORS:
+        return _page("服务初始化中", "<p>数据库尚未就绪（迁移未完成），请稍后重试。</p>"), 503
+    if not ok:
+        return _page("参数错误", "<p>激活码不存在。</p>"), 404
+    return redirect("/admin?p=" + project, code=303)
+
+@app.route("/admin/reset", methods=["POST"])
+def admin_reset():
+    data, err = _project_form()
+    if err is not None:
+        return err
+    return _admin_code_action(data, _reset_code)
+
+@app.route("/admin/delete", methods=["POST"])
+def admin_delete():
+    data, err = _project_form()
+    if err is not None:
+        return err
+    return _admin_code_action(data, _delete_code)
 
 @app.errorhandler(404)
 def not_found(e):

@@ -131,4 +131,39 @@ assert len(codes_j) == 1, codes_j
 r = client.post("/api/meiyou/activate", json={"code": codes_j[0], "device_id": "dev-j1"})
 assert r.get_json()["ok"] is True, r.get_json()
 print("PASS device-bound codes")
+
+# 12. 联网校验 verify + 管理页解绑 / 作废 + 默认项目含连连看
+assert "连连看" in page or "连连看" in client.get("/admin").get_data(as_text=True)
+r = client.post("/api/testapp/verify", json={"code": codes_tt[1], "device_id": "dev-v", "token": "x"})
+assert r.status_code == 200 and r.get_json()["ok"] is False and r.get_json()["message"] == "该激活码尚未激活", r.get_json()
+r = client.post("/api/testapp/activate", json={"code": codes_tt[1], "device_id": "dev-v"})
+j = r.get_json()
+assert j["ok"] is True and j.get("token"), j
+vtoken = j["token"]
+r = client.post("/api/testapp/verify", json={"code": codes_tt[1], "device_id": "dev-v", "token": vtoken})
+assert r.get_json()["ok"] is True, r.get_json()
+r = client.post("/api/testapp/verify", json={"code": codes_tt[1], "device_id": "dev-other", "token": vtoken})
+assert r.get_json()["ok"] is False and r.get_json()["message"] == "该激活码已绑定其他设备", r.get_json()
+r = client.post("/api/testapp/verify", json={"code": codes_tt[1], "device_id": "dev-v", "token": "bad"})
+assert r.get_json()["ok"] is False and r.get_json()["message"] == "激活凭证无效", r.get_json()
+r = client.post("/api/testapp/verify", json={"code": "TT-0000-0000", "device_id": "dev-v", "token": vtoken})
+assert r.get_json()["ok"] is False and r.get_json()["message"] == "激活码不存在", r.get_json()
+r = client.post("/admin/reset", data={"csrf": csrf, "code": codes_tt[1], "project": "testapp"})
+assert r.status_code == 303, r.status_code
+r = client.post("/api/testapp/verify", json={"code": codes_tt[1], "device_id": "dev-v", "token": vtoken})
+assert r.get_json()["ok"] is False and r.get_json()["message"] == "该激活码尚未激活", r.get_json()
+r = client.post("/api/testapp/activate", json={"code": codes_tt[1], "device_id": "dev-new"})
+assert r.get_json()["ok"] is True, r.get_json()
+newtoken = r.get_json()["token"]
+r = client.post("/admin/delete", data={"csrf": csrf, "code": codes_tt[1], "project": "testapp"})
+assert r.status_code == 303, r.status_code
+r = client.post("/api/testapp/verify", json={"code": codes_tt[1], "device_id": "dev-new", "token": newtoken})
+assert r.get_json()["ok"] is False and r.get_json()["message"] == "激活码不存在", r.get_json()
+r = client.post("/admin/reset", data={"csrf": "bad", "code": codes_tt[0], "project": "testapp"})
+assert r.status_code == 403, r.status_code
+r = client.post("/admin/delete", data={"csrf": "bad", "code": codes_tt[0], "project": "testapp"})
+assert r.status_code == 403, r.status_code
+page = client.get("/admin").get_data(as_text=True)
+assert "/admin/reset" in page and "/admin/delete" in page and "解绑" in page and "作废" in page
+print("PASS verify + reset + delete")
 print("ALL TESTS PASSED")

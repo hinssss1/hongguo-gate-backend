@@ -130,6 +130,24 @@ sudo systemctl enable --now hongguo-gate
 项目不存在时 HTTP 404 `{"ok": false, "message": "项目不存在"}`；项目被停用时 HTTP 403 `{"ok": false, "message": "该项目已停用"}`。
 限流时 HTTP 429：`{"ok": false, "message": "请求过于频繁，请稍后再试"}`。
 
+`POST /api/<slug>/verify`（联网复核，只读不消耗；旧地址 `POST /api/verify` 等价于 `/api/hongguo/verify`）
+
+```json
+{"code": "MY-XXXX-XXXX", "device_id": "...", "token": "激活时返回的 token"}
+```
+
+返回（HTTP 200，业务结果）：
+
+```json
+{"ok": true, "message": "有效"}
+{"ok": false, "message": "激活码不存在"}          // 未激活、被作废
+{"ok": false, "message": "该激活码尚未激活"}       // 未核销，或已被后台“解绑”
+{"ok": false, "message": "该激活码已绑定其他设备"} // 设备号不匹配
+{"ok": false, "message": "激活凭证无效"}           // token 不匹配
+```
+
+校验接口让客户端每次启动都能联网确认：后台「解绑」或「作废」后，旧设备下次复核立即失败（见下文「联网复核」一节）。
+
 ## 启用 HTTPS（强烈建议）
 
 管理登录与激活请求都应通过 HTTPS 传输，生产环境请用域名 + HTTPS，例如 Caddy（自动申请证书）：
@@ -194,6 +212,7 @@ python3 test_api.py
 | --- | --- | --- | --- |
 | `hongguo` | 红果 | `HG` | 老项目，老码与旧地址 `/api/activate` 都归它 |
 | `meiyou` | 美柚 | `MY` | 美柚版 APK 用 `/api/meiyou/activate` |
+| `llk` | 连连看 | `LLK` | 咪兔QQ连连看助手启动器用 `/api/llk/activate` + `/api/llk/verify` |
 | 其它 | 后台新建 | 2~4 位大写字母/数字 | 不重复前缀，盐随机生成 |
 
 - 激活码格式 `<前缀>-XXXX-XXXX`，校验和按「前缀 + 码体 + 该项目的盐」计算；盐随项目存库，后台新建项目自动生成。
@@ -217,3 +236,15 @@ python3 test_api.py
 - 设备号来源：App 激活弹窗里的「复制设备号」按钮（Android `Settings.Secure.ANDROID_ID`，16 位十六进制）。
 
 用户拿到包 → 打开 App 激活弹窗 → 点「复制设备号」发给你 → 后台把设备号粘进「绑定设备号」生成一个码 → 把码发给他 → 他激活成功，这个码同时作废；同一个码在别的手机上激活会被拒。
+
+## 联网复核 + 解绑 / 作废（2026-12-22 更新）
+
+给「不需要用户报设备号、但要求一码一机、可远程停用」的客户端（如咪兔QQ连连看助手启动器）用：
+
+- **自动一机一绑**：后台发码时「绑定设备号」留空即可。第一台来激活的设备会被服务端记到 `codes.device_id`，之后同一码在别的设备上激活会报「该激活码已被使用」，无需用户提供机器码。
+- **联网复核**：客户端首次激活保存服务端返回的 `token`；之后启动（或定期）调 `POST /api/<slug>/verify` 提交 `{code, device_id, token}`，服务端确认该码仍存在、仍绑定这台设备且 token 一致才放行。校验只读，不消耗、不改变状态。
+- **后台「解绑」**（管理页每行一个按钮，`POST /admin/reset`，带 CSRF）：清空 `used_at`、`device_id`、`token`，该码恢复为未使用，可用于用户换电脑 / 重装后重新激活（谁先拿来激活就绑谁，操作前确认清楚）。客户端下次复核会得到「该激活码尚未激活」并回到激活窗口。
+- **后台「作废」**（`POST /admin/delete`，带 CSRF）：删除该码。客户端下次复核得到「激活码不存在」，立即停用。删除不可恢复。
+- 存储层新增 `verify_code / reset_code / delete_code`（SQLite `gate.py`、`tursostore.py`、`pgstore.py` 三套接口一致），根目录 `app.py` 同步支持。
+- 自测：`test_api.py`、`moonbase/test_app.py` 新增 verify / reset / delete 断言（正确 token 通过、错设备、错 token、解绑后失效并可重新绑定、作废后激活与校验都返回不存在、CSRF 坏 token 返回 403）。
+

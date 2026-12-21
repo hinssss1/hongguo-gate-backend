@@ -36,6 +36,7 @@ DEFAULT_PROJECT = os.environ.get("HG_DEFAULT_PROJECT", "hongguo")
 PROJECT_SEEDS = (
     ("hongguo", "红果", "HG", "HG2026"),
     ("meiyou", "美柚", "MY", "MY2026"),
+    ("llk", "连连看", "LLK", "LLK2026"),
 )
 SLUG_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
 PREFIX_RE = re.compile(r"^[A-Z0-9]{2,4}$")
@@ -266,6 +267,53 @@ def redeem(db_path, code, device_id, project=DEFAULT_PROJECT):
         except Exception:
             pass
         raise
+    finally:
+        con.close()
+
+
+def verify_code(db_path, code, device_id, token, project=DEFAULT_PROJECT):
+    """联网校验：激活码是否由这台设备激活、凭证是否一致。只读，不消耗码。"""
+    device_id = norm_device(device_id)
+    token = token.strip() if isinstance(token, str) else ""
+    con = connect(db_path)
+    try:
+        row = con.execute(
+            "SELECT used_at, device_id, token FROM codes WHERE code = ? AND project = ?",
+            (code, project),
+        ).fetchone()
+    finally:
+        con.close()
+    if row is None:
+        return False, "激活码不存在"
+    if row[0] is None:
+        return False, "该激活码尚未激活"
+    if (row[1] or "") != device_id:
+        return False, "该激活码已绑定其他设备"
+    if not token or not row[2] or not hmac.compare_digest(str(row[2]), token):
+        return False, "激活凭证无效"
+    return True, "有效"
+
+
+def reset_code(db_path, code, project=DEFAULT_PROJECT):
+    """解绑：清空使用状态与设备绑定，让该码可以重新激活（换电脑用）。"""
+    con = connect(db_path)
+    try:
+        cur = con.execute(
+            "UPDATE codes SET used_at = NULL, device_id = NULL, token = NULL "
+            "WHERE code = ? AND project = ?",
+            (code, project),
+        )
+        return cur.rowcount == 1
+    finally:
+        con.close()
+
+
+def delete_code(db_path, code, project=DEFAULT_PROJECT):
+    """作废：删除激活码记录，之后激活与联网校验都会失败。"""
+    con = connect(db_path)
+    try:
+        cur = con.execute("DELETE FROM codes WHERE code = ? AND project = ?", (code, project))
+        return cur.rowcount == 1
     finally:
         con.close()
 
